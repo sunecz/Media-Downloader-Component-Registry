@@ -1,0 +1,176 @@
+from collections.abc import Sequence
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import joinedload
+
+from api import schemas
+from api.exceptions import UnresolvableDependencyException
+from api.utils import artifact_url
+from core import models
+from core.parser import DatabaseVersionInfo, from_db_version, to_db_version
+from core.resolver import Env, resolve_artifacts_query
+from core.version import VersionInfo, format_version
+
+
+def _dependency_message(prefix: str, names: Sequence[str]) -> str:
+    unique = sorted(set(names))
+    label = "dependency" if len(unique) == 1 else "dependencies"
+    return f"{prefix} {label}: {", ".join(unique)}"
+
+
+def _unresolved_dependency_names(
+    rows: Sequence[tuple[str, str | None, models.Artifact | None]],
+) -> list[str]:
+    return [
+        name for name, version, artifact in rows
+        if artifact is None or version is None
+    ]
+
+
+def _conflicting_dependency_names(
+    rows: Sequence[tuple[str, str | None, models.Artifact | None]],
+) -> list[str]:
+    versions_by_name: dict[str, set[str]] = {}
+    for name, version, artifact in rows:
+        if artifact is None or version is None:
+            continue
+        versions_by_name.setdefault(name, set()).add(version)
+
+    return [
+        name for name, versions in versions_by_name.items()
+        if len(versions) > 1
+    ]
+
+
+def _to_artifacts(
+    rows: Sequence[tuple[str, str | None, models.Artifact | None]],
+    dist_url_base: str,
+) -> list[schemas.Artifact]:
+    unresolved = _unresolved_dependency_names(rows)
+    if unresolved:
+        raise UnresolvableDependencyException(
+            _dependency_message("Could not resolve", unresolved),
+        )
+
+    conflicting = _conflicting_dependency_names(rows)
+    if conflicting:
+        raise UnresolvableDependencyException(
+            _dependency_message("Could not uniquely resolve", conflicting),
+        )
+
+    return [
+        schemas.Artifact(
+            url=artifact_url(dist_url_base, artifact.storage_path),
+            install_path=artifact.install_path,
+            digest=f"{artifact.hash_alg}:{artifact.hash_hex}",
+            encoding=artifact.encoding,
+            size=artifact.size_bytes,
+            encoded_size=artifact.encoded_size_bytes,
+            executable=artifact.is_executable,
+        )
+        for _, _, artifact in rows
+        if artifact is not None
+    ]
+
+
+def _to_release_version(release: models.Release) -> str:
+    return format_version(
+        from_db_version(
+            DatabaseVersionInfo(
+                major=release.major,
+                minor=release.minor,
+                patch=release.patch,
+                extra=release.extra or [],
+                prerelease=release.prerelease,
+                build=release.build,
+                original=release.original,
+            )
+        )
+    )
+
+
+def _to_targets(
+    rows: Sequence[tuple[models.Release, models.Target]],
+) -> list[schemas.Target]:
+    return [
+        schemas.Target(
+            release_version=_to_release_version(release),
+            os=target.os,
+            arch=target.arch,
+            constraints=[
+                schemas.TargetConstraint(
+                    kind=constraint.kind,
+                    min=constraint.min_int,
+                    max=constraint.max_int,
+                    value=constraint.value_str,
+                )
+                for constraint in target.constraints
+            ]
+            if target.constraints else None,
+        )
+        for release, target in rows
+    ]
+
+
+def _to_components(
+    rows: Sequence[str],
+) -> list[schemas.Component]:
+    return [schemas.Component(name=row) for row in rows]
+
+
+class ResolveService:
+
+    def __init__(self, db_session: AsyncSession) -> None:
+        self._db_session = db_session
+
+    async def resolve_component_artifacts(
+        self,
+        component_name: str,
+        version: VersionInfo | None,
+        env: Env,
+        dist_url_base: str,
+    ) -> list[schemas.Artifact]:
+        db_version = to_db_version(version) if version is not None else None
+        stmt = resolve_artifacts_query(
+            component_name=component_name,
+            env=env,
+            version=db_version,
+        )
+
+        rows = (await self._db_session.execute(stmt)).tuples().all()
+        return _to_artifacts(rows, dist_url_base)
+
+    async def resolve_component_targets(
+        self,
+        component_name: str,
+    ) -> list[schemas.Target]:
+        c = models.Component
+        r = models.Release
+        t = models.Target
+
+        stmt = (
+            select(r, t)
+            .join(r, r.id == t.release_id)
+            .join(c, c.id == r.component_id)
+            .where(c.name == component_name)
+            .order_by(
+                r.major.desc(),
+                r.minor.desc(),
+                r.patch.desc(),
+                r.extra.desc(),
+                (r.prerelease.is_(None)).desc(),
+                r.prerelease.desc(),
+            )
+            .options(joinedload(t.constraints))
+        )
+
+        rows = (await self._db_session.execute(stmt)).unique().tuples().all()
+        return _to_targets(rows)
+
+    async def resolve_components(self) -> list[schemas.Component]:
+        c = models.Component
+        stmt = select(c.name).order_by(c.name)
+
+        rows = (await self._db_session.execute(stmt)).scalars().all()
+        return _to_components(rows)

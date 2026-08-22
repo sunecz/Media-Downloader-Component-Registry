@@ -1,0 +1,38 @@
+[project]
+name = "md-component-registry"
+version = "0.0.1"
+requires-python = ">=3.14"
+
+dependencies = [
+	"basedpyright",
+	"autopep8",
+	"pre-commit",
+	"pytest",
+	"testcontainers[postgres]",
+	"md-component-registry-core",
+	"md-component-registry-api",
+	"md-component-registry-admin",
+	"md-component-registry-cli",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "perf: resolver query-plan performance tests; opt in with --run-perf (skipped by default, slow)",
+]
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = []
+
+[tool.uv.workspace]
+members = ["core", "admin", "api", "cli"]
+
+[tool.uv.sources]
+md-component-registry-core = { workspace = true }
+md-component-registry-api = { workspace = true }
+md-component-registry-admin = { workspace = true }
+md-component-registry-cli = { workspace = true }

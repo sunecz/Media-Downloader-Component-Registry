@@ -1,0 +1,249 @@
+"""
+Parse, compare, and format version strings.
+
+Supports strict SemVer, common real-world version formats, and renders
+parsed versions back to a canonical string for storage paths and API output.
+"""
+
+import re
+from dataclasses import dataclass
+from typing import Literal
+
+type SemIdent = int | str
+type ParsedAs = Literal["semver", "realworld", "unknown"]
+
+
+@dataclass(slots=True, frozen=True)
+class VersionInfo:
+    major: int
+    minor: int
+    patch: int
+    extra: list[int]
+    prerelease: list[SemIdent] | None
+    build: str | None
+    original: str
+    parsed_as: ParsedAs
+
+
+# ---------------------------------------------------------------------------
+# Strict SemVer
+# ---------------------------------------------------------------------------
+
+_SEMVER_RE = re.compile(
+    r"""
+    ^
+    (?P<major>0|[1-9]\d*)
+    \.
+    (?P<minor>0|[1-9]\d*)
+    \.
+    (?P<patch>0|[1-9]\d*)
+    (?:-
+        (?P<prerelease>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)
+    )?
+    (?:\+
+        (?P<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)
+    )?
+    $
+    """,
+    re.VERBOSE,
+)
+
+
+def _valid_numeric_identifier(token: str) -> bool:
+    return token == "0" or (token.isdigit() and not token.startswith("0"))
+
+
+def _split_prerelease(value: str | None) -> list[SemIdent] | None:
+    if value is None:
+        return None
+
+    out: list[SemIdent] = []
+
+    for part in value.split("."):
+        if part.isdigit():
+            out.append(int(part))
+        else:
+            out.append(part.lower())
+
+    return out if out else None
+
+
+def _parse_semver(text: str) -> VersionInfo | None:
+    match = _SEMVER_RE.fullmatch(text)
+    if not match:
+        return None
+
+    prerelease_raw = match.group("prerelease")
+
+    if prerelease_raw is not None:
+        # Validate numeric identifiers (no leading zeros)
+        for part in prerelease_raw.split("."):
+            if part.isdigit() and not _valid_numeric_identifier(part):
+                return None
+
+    return VersionInfo(
+        major=int(match.group("major")),
+        minor=int(match.group("minor")),
+        patch=int(match.group("patch")),
+        extra=[],
+        prerelease=_split_prerelease(prerelease_raw),
+        build=match.group("build"),
+        original=text,
+        parsed_as="semver",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Real-world fallback
+# ---------------------------------------------------------------------------
+
+_PRERELEASE_CANON: dict[str, str] = {
+    "a": "alpha",
+    "alpha": "alpha",
+    "b": "beta",
+    "beta": "beta",
+    "rc": "rc",
+    "pre": "pre",
+    "preview": "preview",
+    "dev": "dev",
+    "nightly": "nightly",
+    "snapshot": "snapshot",
+    "ea": "ea",
+    "canary": "canary",
+}
+
+
+_REALWORLD_RE = re.compile(
+    r"""
+    (?ix)
+
+    (?<!\d)
+    v?
+
+    (?P<core>
+        (?:\d{4}[.-]\d{1,2}[.-]\d{1,2})        # date version
+        |
+        (?:\d+(?:[._-]\d+){0,12})              # numeric segments
+    )
+
+    (?P<ppatch>p\d+)?                          # OpenSSH patchlevel
+
+    (?:
+        [\s._-]?
+        (?P<tag>alpha|beta|rc|pre|preview|canary|dev|nightly|snapshot|ea|a|b)
+        [\s._-]?
+        (?P<tagnum>\d+)?
+    )?
+
+    (?P<build>
+        (?:\+|[\s._-](?:build|rev|revision|r)[\s._-]?)
+        [0-9a-z]+(?:[._-][0-9a-z]+)*
+    )?
+
+    (?!\d)
+    """,
+    re.VERBOSE,
+)
+
+
+def parse_version(text: str) -> VersionInfo:
+    raw = text.strip()
+
+    # 1) Strict SemVer
+    semver = _parse_semver(raw)
+    if semver:
+        return semver
+
+    # 2) Real-world fallback
+    match = _REALWORLD_RE.search(raw)
+
+    if not match:
+        return VersionInfo(
+            major=0,
+            minor=0,
+            patch=0,
+            extra=[],
+            prerelease=[raw.lower()],
+            build=None,
+            original=text,
+            parsed_as="unknown",
+        )
+
+    core = match.group("core")
+    ppatch = match.group("ppatch") or ""
+    tag = (match.group("tag") or "").lower()
+    tagnum = match.group("tagnum") or ""
+    build_raw = (match.group("build") or "").strip()
+
+    nums = [int(x) for x in re.split(r"[._-]", core) if x]
+
+    # Date version: YYYY-M-D
+    if (
+        len(nums) == 3
+        and nums[0] >= 1900
+        and 1 <= nums[1] <= 12
+        and 1 <= nums[2] <= 31
+    ):
+        major, minor, patch = nums
+        extra: list[int] = []
+
+    else:
+        major = nums[0] if len(nums) > 0 else 0
+        minor = nums[1] if len(nums) > 1 else 0
+        patch = nums[2] if len(nums) > 2 else 0
+        extra = nums[3:]
+
+    # OpenSSH patchlevel
+    if ppatch:
+        extra.append(int(ppatch[1:]))
+
+    prerelease: list[SemIdent] | None = None
+
+    if tag:
+        prerelease = []
+        prerelease.append(_PRERELEASE_CANON.get(tag, tag))
+        if tagnum:
+            prerelease.append(int(tagnum))
+
+    build = None
+    if build_raw:
+        build = build_raw[1:] if build_raw.startswith("+") else build_raw
+
+    return VersionInfo(
+        major=major,
+        minor=minor,
+        patch=patch,
+        extra=extra,
+        prerelease=prerelease,
+        build=build,
+        original=text,
+        parsed_as="realworld",
+    )
+
+# ---------------------------------------------------------------------------
+# Canonical formatting
+# ---------------------------------------------------------------------------
+
+
+def format_version(version: VersionInfo) -> str:
+    """
+    Render a parsed version to its canonical string form.
+
+    Numeric segments are written without leading zeros. Missing patch and
+    extra segments are preserved as zero values (for example, ``1.08`` becomes
+    ``1.8.0``).
+    """
+    result = f"{version.major}.{version.minor}.{version.patch}"
+
+    if version.extra:
+        extra = ".".join(str(segment) for segment in version.extra)
+        result = f"{result}.{extra}"
+
+    if version.prerelease:
+        prerelease = ".".join(str(ident) for ident in version.prerelease)
+        result = f"{result}-{prerelease}"
+
+    if version.build:
+        result = f"{result}+{version.build}"
+
+    return result

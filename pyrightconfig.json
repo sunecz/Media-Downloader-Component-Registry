@@ -1,0 +1,44 @@
+{
+	"pythonVersion": "3.14",
+	"venvPath": ".",
+	"venv": ".venv",
+	"include": [
+		"core/src",
+		"admin/src",
+		"api/src",
+		"tests"
+	],
+	"exclude": [
+		"**/__pycache__",
+		"**/.pytest_cache",
+		".venv"
+	],
+	"executionEnvironments": [
+		{
+			"root": "core/src"
+		},
+		{
+			"root": "admin/src",
+			"extraPaths": [
+				"core/src"
+			]
+		},
+		{
+			"root": "api/src",
+			"extraPaths": [
+				"core/src"
+			]
+		},
+		{
+			"root": "tests",
+			"extraPaths": [
+				"core/src",
+				"api/src",
+				"admin/src"
+			]
+		}
+	],
+	"typeCheckingMode": "strict",
+	"reportPrivateImportUsage": "none",
+	"reportMissingTypeStubs": "none"
+}

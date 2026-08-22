@@ -1,0 +1,547 @@
+"""Behavioral resolver tests against a live throwaway Postgres."""
+
+from typing import Any
+
+from sqlalchemy import Select, literal, select
+from sqlalchemy.orm import Session
+
+from core.models import Component, Release, Target
+from core.resolver import (
+    Env,
+    _resolve_best_target_for_candidates,  # pyright: ignore[reportPrivateUsage]
+)
+from .db_factories import (
+    ResolveRow,
+    add_dependency_int_constraint,
+    add_int_constraint,
+    add_str_constraint,
+    explain_plan,
+    find_plan_nodes,
+    make_artifact,
+    make_component,
+    make_dependency,
+    make_release,
+    make_target,
+    resolve,
+)
+
+LINUX = Env(os="linux", arch="amd64", constraints={})
+
+type VersionSpec = tuple[int, int,
+                         int] | tuple[int, int, int, list[str] | None]
+
+
+def _lib_with_releases(
+    session: Session,
+    versions: list[VersionSpec],
+    *,
+    os: str = "linux",
+    arch: str = "amd64",
+    lib_name: str = "lib",
+) -> tuple[Component, list[tuple[Release, Target]]]:
+    """
+    Create `lib` with one target+artifact per release.
+
+    Each `versions` entry is `(major, minor, patch)` or
+    `(major, minor, patch, prerelease)` where `prerelease` is `list[str]` or `None`.
+    """
+    lib = make_component(session, lib_name)
+    releases: list[tuple[Release, Target]] = []
+    for entry in versions:
+        if len(entry) == 4:
+            major, minor, patch, prerelease = entry
+        else:
+            major, minor, patch = entry
+            prerelease = None
+        release = make_release(
+            session, lib, major, minor, patch, prerelease=prerelease
+        )
+        target = make_target(session, release, os=os, arch=arch)
+        make_artifact(session, target, f"{lib_name}-{release.original}")
+        releases.append((release, target))
+    return lib, releases
+
+
+def _app_depending_on(
+    session: Session,
+    lib: Component,
+    *,
+    os: str = "linux",
+    arch: str = "amd64",
+    app_name: str = "app",
+    **bounds: Any,
+) -> Component:
+    """Create root `app` with a single target that depends on `lib`."""
+    app = make_component(session, app_name)
+    app_release = make_release(session, app, 1, 0, 0)
+    app_target = make_target(session, app_release, os=os, arch=arch)
+    make_artifact(session, app_target, f"{app_name}-1.0.0")
+    make_dependency(session, app_target, lib, **bounds)
+    return app
+
+
+def _lib_rows(rows: list[ResolveRow]) -> list[ResolveRow]:
+    return [r for r in rows if r[0] == "lib"]
+
+
+# ---------------------------------------------------------------------------
+# Version bound coalescing
+# ---------------------------------------------------------------------------
+
+
+def test_min_major_only_matches_regardless_of_minor_patch(db_session: Session) -> None:
+    lib, _ = _lib_with_releases(
+        db_session, [(1, 9, 0), (2, 0, 0), (2, 5, 9)]
+    )
+    _app_depending_on(db_session, lib, min_major=2)
+
+    rows = resolve(db_session, "app", LINUX)
+    lib_rows = _lib_rows(rows)
+    assert len(lib_rows) == 1
+    assert lib_rows[0][1] == "2.5.9"
+
+
+def test_max_major_excludes_newer_major(db_session: Session) -> None:
+    lib, _ = _lib_with_releases(
+        db_session, [(2, 0, 0), (2, 5, 0), (3, 0, 0)]
+    )
+    _app_depending_on(db_session, lib, max_major=2)
+
+    rows = resolve(db_session, "app", LINUX)
+    lib_rows = _lib_rows(rows)
+    assert len(lib_rows) == 1
+    assert lib_rows[0][1] == "2.5.0"
+
+
+def test_unbounded_upper_allows_very_large_major(db_session: Session) -> None:
+    lib, _ = _lib_with_releases(db_session, [(1, 0, 0), (999999, 0, 0)])
+    _app_depending_on(db_session, lib, min_major=1)
+
+    rows = resolve(db_session, "app", LINUX)
+    lib_rows = _lib_rows(rows)
+    assert len(lib_rows) == 1
+    assert lib_rows[0][1] == "999999.0.0"
+
+
+def test_min_require_stable_excludes_prerelease(db_session: Session) -> None:
+    lib, _ = _lib_with_releases(
+        db_session,
+        [
+            (2, 0, 0, None),
+            (2, 1, 0, ["S:rc", "N:000000000001"]),
+        ],
+    )
+    _app_depending_on(db_session, lib, min_major=2, min_require_stable=True)
+
+    rows = resolve(db_session, "app", LINUX)
+    lib_rows = _lib_rows(rows)
+    assert len(lib_rows) == 1
+    assert lib_rows[0][1] == "2.0.0"
+
+
+def test_no_stability_opinion_allows_prerelease(db_session: Session) -> None:
+    lib, _ = _lib_with_releases(
+        db_session,
+        [(2, 1, 0, ["S:rc", "N:000000000001"])],
+    )
+    _app_depending_on(db_session, lib, min_major=2)
+
+    rows = resolve(db_session, "app", LINUX)
+    lib_rows = _lib_rows(rows)
+    assert len(lib_rows) == 1
+    assert lib_rows[0][1] == "2.1.0-rc.1"
+
+
+# ---------------------------------------------------------------------------
+# Constraint matching
+# ---------------------------------------------------------------------------
+
+
+def test_undeclared_constraint_dimension_excludes_target(db_session: Session) -> None:
+    # Target requires windows_version_major, but the request omits that dimension.
+    app = make_component(db_session, "app")
+    release = make_release(db_session, app, 1, 0, 0)
+    target = make_target(db_session, release, os="windows", arch="amd64")
+    add_int_constraint(db_session, target, "windows_version_major", min_int=7)
+    make_artifact(db_session, target, "app-constrained")
+
+    env = Env(os="windows", arch="amd64", constraints={})
+    rows = resolve(db_session, "app", env)
+    assert rows == []
+
+
+def test_int_constraint_range_includes_and_excludes(db_session: Session) -> None:
+    app = make_component(db_session, "app")
+    release = make_release(db_session, app, 1, 0, 0)
+    target = make_target(db_session, release, os="windows", arch="amd64")
+    add_int_constraint(
+        db_session, target, "windows_version_major", min_int=7, max_int=None
+    )
+    make_artifact(db_session, target, "app-win7+")
+
+    ok = Env(
+        os="windows",
+        arch="amd64",
+        constraints={"windows_version_major": 7},
+    )
+    bad = Env(
+        os="windows",
+        arch="amd64",
+        constraints={"windows_version_major": 6},
+    )
+
+    ok_rows = resolve(db_session, "app", ok)
+    assert len(ok_rows) == 1
+    artifact = ok_rows[0][2]
+    assert artifact is not None
+    assert artifact.storage_path == "app-win7+"
+
+    assert resolve(db_session, "app", bad) == []
+
+
+def test_str_constraint_exact_match(db_session: Session) -> None:
+    app = make_component(db_session, "app")
+    release = make_release(db_session, app, 1, 0, 0)
+    target = make_target(db_session, release, os="linux", arch="amd64")
+    add_str_constraint(db_session, target, "distro", "alpine")
+    make_artifact(db_session, target, "app-alpine")
+
+    alpine = Env(os="linux", arch="amd64", constraints={"distro": "alpine"})
+    ubuntu = Env(os="linux", arch="amd64", constraints={"distro": "ubuntu"})
+
+    alpine_rows = resolve(db_session, "app", alpine)
+    assert len(alpine_rows) == 1
+    artifact = alpine_rows[0][2]
+    assert artifact is not None
+    assert artifact.storage_path == "app-alpine"
+
+    assert resolve(db_session, "app", ubuntu) == []
+
+
+# ---------------------------------------------------------------------------
+# Target ranking
+# ---------------------------------------------------------------------------
+
+
+def test_newer_generic_outranks_older_exact_constraint_match(
+    db_session: Session,
+) -> None:
+    app = make_component(db_session, "app")
+
+    old = make_release(db_session, app, 1, 0, 0)
+    old_target = make_target(db_session, old, os="windows", arch="amd64")
+    add_int_constraint(
+        db_session, old_target, "windows_version_major", min_int=7
+    )
+    make_artifact(db_session, old_target, "app-1.0.0-exact")
+
+    new = make_release(db_session, app, 2, 0, 0)
+    new_target = make_target(db_session, new, os="windows", arch="amd64")
+    make_artifact(db_session, new_target, "app-2.0.0-generic")
+
+    env = Env(
+        os="windows",
+        arch="amd64",
+        constraints={"windows_version_major": 7},
+    )
+    rows = resolve(db_session, "app", env)
+    assert len(rows) == 1
+    assert rows[0][1] == "2.0.0"
+    artifact = rows[0][2]
+    assert artifact is not None
+    assert artifact.storage_path == "app-2.0.0-generic"
+
+
+def test_same_release_exact_platform_beats_wildcard(db_session: Session) -> None:
+    app = make_component(db_session, "app")
+    release = make_release(db_session, app, 1, 0, 0)
+
+    wildcard = make_target(db_session, release, os=None, arch=None)
+    make_artifact(db_session, wildcard, "app-wildcard")
+
+    exact = make_target(db_session, release, os="linux", arch="amd64")
+    make_artifact(db_session, exact, "app-exact")
+
+    rows = resolve(db_session, "app", LINUX)
+    assert len(rows) == 1
+    artifact = rows[0][2]
+    assert artifact is not None
+    assert artifact.storage_path == "app-exact"
+
+
+# ---------------------------------------------------------------------------
+# Plan-shape tests (structured EXPLAIN)
+# ---------------------------------------------------------------------------
+
+
+def _seed_constrained_app(session: Session) -> Env:
+    app = make_component(session, "app")
+    release = make_release(session, app, 1, 0, 0)
+    target = make_target(session, release, os="windows", arch="amd64")
+    add_int_constraint(
+        session, target, "windows_version_major", min_int=7
+    )
+    make_artifact(session, target, "app-win")
+    # Also seed a failing target so the anti-join has something to exclude.
+    other = make_release(session, app, 1, 1, 0)
+    other_target = make_target(session, other, os="windows", arch="amd64")
+    add_int_constraint(
+        session, other_target, "windows_version_major", min_int=10
+    )
+    make_artifact(session, other_target, "app-win10")
+    return Env(
+        os="windows", arch="amd64", constraints={"windows_version_major": 7}
+    )
+
+
+def _best_target_stmt(env: Env) -> Select[Any]:
+    """Executable SELECT wrapping the best-target LATERAL (no DISTINCT aggregates)."""
+    lateral = _resolve_best_target_for_candidates(
+        candidate_cols=Release.__table__.c,
+        env=env,
+    )
+    return (
+        select(lateral)
+        .select_from(Release)
+        .outerjoin(lateral, literal(True))
+    )
+
+
+def test_constraint_gate_uses_anti_join(db_session: Session) -> None:
+    # EXPLAIN the best-target select alone - the full artifacts query's DISTINCT
+    # introduces Aggregate nodes unrelated to the constraint gate.
+    env = _seed_constrained_app(db_session)
+    plan = explain_plan(db_session, _best_target_stmt(env))
+
+    anti = find_plan_nodes(plan, lambda n: n.get("Join Type") == "Anti")
+    assert anti, "expected an Anti join in the plan for the constraint gate"
+
+    aggregates = find_plan_nodes(
+        plan,
+        lambda n: n.get("Node Type")
+        in {"Aggregate", "HashAggregate", "GroupAggregate"}
+        # Specificity's correlated COUNT is a SubPlan Aggregate - allowed.
+        and n.get("Parent Relationship") != "SubPlan",
+    )
+    assert not aggregates, (
+        "constraint gate must not use GROUP BY/HAVING aggregate; "
+        f"found {[n.get("Node Type") for n in aggregates]}"
+    )
+
+
+def test_specificity_is_evaluated_as_subplan(db_session: Session) -> None:
+    env = _seed_constrained_app(db_session)
+    plan = explain_plan(db_session, _best_target_stmt(env))
+
+    subplans = find_plan_nodes(
+        plan, lambda n: n.get("Parent Relationship") == "SubPlan"
+    )
+    assert subplans, "expected specificity to appear as a SubPlan node"
+
+
+# ---------------------------------------------------------------------------
+# End-to-end resolution
+# ---------------------------------------------------------------------------
+
+
+def _wildcard_app_target(
+    session: Session,
+) -> Target:
+    app = make_component(session, "app")
+    release = make_release(session, app, 1, 0, 0)
+    target = make_target(session, release)
+    make_artifact(session, target, "app-1.0.0")
+    return target
+
+
+def test_platform_scoped_dependency_is_pruned_outside_its_environment(
+    db_session: Session,
+) -> None:
+    lib, _ = _lib_with_releases(
+        db_session,
+        [(1, 0, 0)],
+        os="windows",
+        lib_name="mp4decrypt",
+    )
+    app_target = _wildcard_app_target(db_session)
+    make_dependency(
+        db_session,
+        app_target,
+        lib,
+        os="windows",
+        arch="amd64",
+    )
+
+    windows = Env(os="windows", arch="amd64", constraints={})
+    assert {row[0] for row in resolve(db_session, "app", windows)} == {
+        "app",
+        "mp4decrypt",
+    }
+    assert [row[0] for row in resolve(db_session, "app", LINUX)] == ["app"]
+    windows_arm = Env(os="windows", arch="arm64", constraints={})
+    assert [row[0] for row in resolve(db_session, "app", windows_arm)] == ["app"]
+
+
+def test_matching_scoped_dependency_still_reports_unresolved_target(
+    db_session: Session,
+) -> None:
+    lib = make_component(db_session, "lib")
+    release = make_release(db_session, lib, 1, 0, 0)
+    target = make_target(db_session, release, os="linux", arch="amd64")
+    make_artifact(db_session, target, "lib-linux")
+
+    app_target = _wildcard_app_target(db_session)
+    make_dependency(db_session, app_target, lib, os="windows")
+
+    windows = Env(os="windows", arch="amd64", constraints={})
+    rows = resolve(db_session, "app", windows)
+    assert ("lib", None, None) in rows
+
+
+def test_dependency_constraints_select_independent_version_ranges(
+    db_session: Session,
+) -> None:
+    lib, _ = _lib_with_releases(
+        db_session,
+        [(1, 0, 0), (2, 0, 0)],
+        os="windows",
+    )
+    app_target = _wildcard_app_target(db_session)
+
+    old = make_dependency(db_session, app_target, lib, max_major=1)
+    add_dependency_int_constraint(
+        db_session,
+        old,
+        "windows_version_major",
+        max_int=9,
+    )
+    new = make_dependency(db_session, app_target, lib, min_major=2)
+    add_dependency_int_constraint(
+        db_session,
+        new,
+        "windows_version_major",
+        min_int=10,
+    )
+
+    windows_7 = Env(
+        os="windows",
+        arch="amd64",
+        constraints={"windows_version_major": 7},
+    )
+    windows_10 = Env(
+        os="windows",
+        arch="amd64",
+        constraints={"windows_version_major": 10},
+    )
+    assert _lib_rows(resolve(db_session, "app", windows_7))[0][1] == "1.0.0"
+    assert _lib_rows(resolve(db_session, "app", windows_10))[0][1] == "2.0.0"
+
+
+def test_overlapping_dependency_scopes_keep_conflicting_versions(
+    db_session: Session,
+) -> None:
+    lib, _ = _lib_with_releases(
+        db_session,
+        [(1, 0, 0), (2, 0, 0)],
+        os="windows",
+    )
+    app_target = _wildcard_app_target(db_session)
+
+    old = make_dependency(db_session, app_target, lib, max_major=1)
+    add_dependency_int_constraint(
+        db_session,
+        old,
+        "windows_version_major",
+        min_int=7,
+    )
+    new = make_dependency(db_session, app_target, lib, min_major=2)
+    add_dependency_int_constraint(
+        db_session,
+        new,
+        "windows_version_major",
+        min_int=7,
+    )
+
+    env = Env(
+        os="windows",
+        arch="amd64",
+        constraints={"windows_version_major": 10},
+    )
+    assert {row[1] for row in _lib_rows(resolve(db_session, "app", env))} == {
+        "1.0.0",
+        "2.0.0",
+    }
+
+
+def test_unscoped_dependencies_on_split_targets_resolve_unchanged(
+    db_session: Session,
+) -> None:
+    lib, _ = _lib_with_releases(db_session, [(1, 0, 0)])
+    app = make_component(db_session, "app")
+    release = make_release(db_session, app, 1, 0, 0)
+    linux_target = make_target(db_session, release, os="linux", arch="amd64")
+    make_artifact(db_session, linux_target, "app-linux")
+    make_dependency(db_session, linux_target, lib)
+
+    rows = resolve(db_session, "app", LINUX)
+    assert {row[0] for row in rows} == {"app", "lib"}
+
+
+def test_diamond_dependency_resolves_shared_component_once(
+    db_session: Session,
+) -> None:
+    # app → b, app → c; b → d, c → d
+    d = make_component(db_session, "d")
+    d_release = make_release(db_session, d, 1, 0, 0)
+    d_target = make_target(db_session, d_release, os="linux", arch="amd64")
+    make_artifact(db_session, d_target, "d-1.0.0")
+
+    b = make_component(db_session, "b")
+    b_release = make_release(db_session, b, 1, 0, 0)
+    b_target = make_target(db_session, b_release, os="linux", arch="amd64")
+    make_artifact(db_session, b_target, "b-1.0.0")
+    make_dependency(db_session, b_target, d)
+
+    c = make_component(db_session, "c")
+    c_release = make_release(db_session, c, 1, 0, 0)
+    c_target = make_target(db_session, c_release, os="linux", arch="amd64")
+    make_artifact(db_session, c_target, "c-1.0.0")
+    make_dependency(db_session, c_target, d)
+
+    app = make_component(db_session, "app")
+    app_release = make_release(db_session, app, 1, 0, 0)
+    app_target = make_target(db_session, app_release, os="linux", arch="amd64")
+    make_artifact(db_session, app_target, "app-1.0.0")
+    make_dependency(db_session, app_target, b)
+    make_dependency(db_session, app_target, c)
+
+    rows = resolve(db_session, "app", LINUX)
+    names = [r[0] for r in rows]
+    assert names.count("d") == 1
+    assert set(names) == {"app", "b", "c", "d"}
+
+
+def test_no_version_path_considers_all_releases(db_session: Session) -> None:
+    # More than any plausible candidate cap; only the oldest satisfies the
+    # request constraint.  Proves the uncapped candidate_releases scan.
+    app = make_component(db_session, "app")
+    env = Env(
+        os="linux", arch="amd64", constraints={"distro": "alpine"}
+    )
+
+    for major in range(1, 26):
+        release = make_release(db_session, app, major, 0, 0)
+        target = make_target(db_session, release, os="linux", arch="amd64")
+        if major == 1:
+            add_str_constraint(db_session, target, "distro", "alpine")
+            make_artifact(db_session, target, "app-old-alpine")
+        else:
+            add_str_constraint(db_session, target, "distro", "ubuntu")
+            make_artifact(db_session, target, f"app-{major}.0.0-ubuntu")
+
+    rows = resolve(db_session, "app", env)
+    assert len(rows) == 1
+    assert rows[0][1] == "1.0.0"
+    artifact = rows[0][2]
+    assert artifact is not None
+    assert artifact.storage_path == "app-old-alpine"

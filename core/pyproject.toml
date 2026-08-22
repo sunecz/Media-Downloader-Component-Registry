@@ -1,0 +1,13 @@
+[project]
+name = "md-component-registry-core"
+version = "0.0.1"
+requires-python = ">=3.14"
+
+dependencies = ["SQLAlchemy>=2.0", "asyncpg", "alembic", "msgspec"]
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
