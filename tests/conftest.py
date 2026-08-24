@@ -25,6 +25,23 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "plan regressions). Skipped by default. Add -s too to also see "
         "their progress/timing logging as it happens.",
     )
+    parser.addoption(
+        "--perf-stat",
+        action="store_true",
+        default=False,
+        help="After each @pytest.mark.perf regression check, run warmed-up "
+        "timing loops and print aggregate statistics (informational only). "
+        "Requires --run-perf and -s/--capture=no so the stats are visible.",
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    if not config.getoption("--perf-stat"):
+        return
+    if not config.getoption("--run-perf"):
+        raise pytest.UsageError("--perf-stat requires --run-perf")
+    if config.getoption("capture") != "no":
+        raise pytest.UsageError("--perf-stat requires -s/--capture=no")
 
 
 def pytest_collection_modifyitems(

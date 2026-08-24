@@ -15,6 +15,11 @@ PostgreSQL's planning phase doesn't slip through. Timing uses a generous
 ceiling: good runs land in ~10-20ms, regressions in the hundreds of ms to
 low seconds.
 
+Optionally, add `--perf-stat` (requires `--run-perf` and `-s`) to also run
+warmed-up timing loops after that regression check and print aggregate
+statistics. Those samples are informational only and are not part of the
+pass/fail threshold.
+
 The million-row backlog is seeded once per session (committed, outside
 the per-test rollback) and reused by every test below.
 
@@ -25,6 +30,7 @@ that's session-wide and would change every other test's output too.
 from collections.abc import Generator
 from dataclasses import dataclass
 import logging
+import statistics
 import time
 
 import pytest
@@ -65,9 +71,35 @@ LINUX = Env(os="linux", arch="amd64", constraints={})
 # Wide margin either way without being loose enough to stop catching them.
 _FAST_SECONDS = 0.5
 
+# Optional --perf-stat sampling (excluded from the regression assertion).
+_STAT_WARMUPS = 3
+_STAT_SAMPLES = 10
 
 _BACKLOG_COUNT = 1_000_000
 _BACKLOG_NAME = "perf-shared-backlog"
+
+
+@dataclass(slots=True)
+class _PerfStatState:
+    """Mutable holder so --perf-stat can be toggled per test without globals."""
+    enabled: bool = False
+
+
+# Set by the autouse fixture below so helpers can see --perf-stat without
+# threading pytestconfig through every call site.
+_perf_stat = _PerfStatState()
+
+
+@pytest.fixture(autouse=True)
+def _capture_perf_stat(  # pyright: ignore[reportUnusedFunction]
+    pytestconfig: pytest.Config,
+) -> Generator[None, None, None]:
+    previous = _perf_stat.enabled
+    _perf_stat.enabled = bool(pytestconfig.getoption("--perf-stat"))
+    try:
+        yield
+    finally:
+        _perf_stat.enabled = previous
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +232,46 @@ def _time_resolution(
     return rows, elapsed
 
 
+def _report_timing_stats(
+    session: Session,
+    component_name: str,
+    env: Env,
+    min_version: DatabaseVersionInfo | None,
+    max_version: DatabaseVersionInfo | None,
+) -> None:
+    """
+    Optional warmed-up multi-run timing summary for --perf-stat.
+
+    Warm-ups are discarded; measured samples are kept in full (no outlier
+    trimming). Informational only - does not assert against a threshold.
+    """
+    for _ in range(_STAT_WARMUPS):
+        _time_resolution(
+            session, component_name, env, min_version, max_version,
+        )
+
+    samples: list[float] = []
+    for _ in range(_STAT_SAMPLES):
+        _, elapsed = _time_resolution(
+            session, component_name, env, min_version, max_version,
+        )
+        samples.append(elapsed)
+
+    mean = statistics.fmean(samples)
+    stdev = statistics.stdev(samples) if len(samples) > 1 else 0.0
+    logger.info(
+        "resolve(%r) stats over %d samples after %d warm-ups: "
+        "mean=%.1fms stdev=%.1fms min=%.1fms max=%.1fms",
+        component_name,
+        len(samples),
+        _STAT_WARMUPS,
+        mean * 1000,
+        stdev * 1000,
+        min(samples) * 1000,
+        max(samples) * 1000,
+    )
+
+
 def _assert_fast_and_narrow(
     session: Session,
     component_name: str,
@@ -239,6 +311,11 @@ def _assert_fast_and_narrow(
         "keeps target/release reachable only via an indexed, per-row "
         f"probe has regressed:\n{seq_scans}"
     )
+
+    if _perf_stat.enabled:
+        _report_timing_stats(
+            session, component_name, env, min_version, max_version,
+        )
 
     return rows
 
