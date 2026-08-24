@@ -41,7 +41,12 @@ from sqlalchemy.orm import Session
 
 from core.models import Artifact, Component
 from core.parser import DatabaseVersionInfo
-from core.resolver import Env, resolve_artifacts_query
+from core.resolver import (
+    Env,
+    QueryShape,
+    resolve_artifacts_params,
+    resolve_artifacts_query,
+)
 
 from .db_factories import (
     ResolveRow,
@@ -191,7 +196,9 @@ def _shared_component(session: Session, backlog: PerfBacklog) -> Component:
 
 
 def _plan_shape(
-    session: Session, stmt: Select[tuple[str, str, Artifact]]
+    session: Session,
+    stmt: Select[tuple[str, str, Artifact]],
+    params: dict[str, object],
 ) -> dict[str, object]:
     """
     EXPLAIN (FORMAT JSON), no ANALYZE - never executes the query, just asks
@@ -206,7 +213,9 @@ def _plan_shape(
     """
     compiled = stmt.compile(dialect=postgresql.dialect())
     raw_cursor = session.connection().connection.cursor()
-    raw_cursor.execute(f"EXPLAIN (FORMAT JSON) {compiled}", compiled.params)
+    raw_cursor.execute(
+        f"EXPLAIN (FORMAT JSON) {compiled}", {**compiled.params, **params}
+    )
     row = raw_cursor.fetchone()
     assert row is not None, "EXPLAIN returned no row"
     return row[0][0]["Plan"]
@@ -279,11 +288,17 @@ def _assert_fast_and_narrow(
     min_version: DatabaseVersionInfo | None = None,
     max_version: DatabaseVersionInfo | None = None,
 ) -> list[ResolveRow]:
+    # Built per call rather than via a map: this runs once per test for a
+    # single non-executing EXPLAIN, and the timed path below goes through
+    # `resolve()`, which does reuse statements.
     stmt = resolve_artifacts_query(
+        QueryShape.for_request(env, min_version, max_version)
+    )
+    params = resolve_artifacts_params(
         component_name=component_name, env=env,
         min_version=min_version, max_version=max_version,
     )
-    plan = _plan_shape(session, stmt)
+    plan = _plan_shape(session, stmt, params)
     rows, elapsed = _time_resolution(
         session, component_name, env, min_version, max_version,
     )

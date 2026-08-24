@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
@@ -9,8 +9,39 @@ from api.exceptions import UnresolvableDependencyException
 from api.utils import artifact_url
 from core import models
 from core.parser import DatabaseVersionInfo, from_db_version, to_db_version
-from core.resolver import Env, resolve_artifacts_query
+from core.resolver import (
+    Env,
+    QueryShape,
+    resolve_artifacts_params,
+    resolve_artifacts_query,
+)
 from core.version import VersionInfo, format_version
+
+type _ArtifactsQuery = Select[tuple[str, str, models.Artifact]]
+
+# One built statement per SQL shape. Construction costs several times more
+# than execution, and the shapes are a handful of discrete combinations, so
+# a plain map is enough - no eviction, no pre-compute.
+#
+# Module level, not an instance attribute: `ResolveService` is constructed
+# per request by the dependency provider, so an instance map would never be
+# reused. Two concurrent misses can build the same shape twice; the results
+# are equivalent and immutable and the dict write is atomic, so the race is
+# benign and needs no lock.
+#
+# Bounded by code, not by request payload: `root` has six values and
+# `constraint_kinds` follows `api.factories.KNOWN_CONSTRAINTS`, which is a
+# hardcoded list. Keep it that way - a constraint set built from request
+# input would turn this into unbounded growth.
+_ARTIFACTS_QUERIES: dict[QueryShape, _ArtifactsQuery] = {}
+
+
+def _artifacts_query(shape: QueryShape) -> _ArtifactsQuery:
+    query = _ARTIFACTS_QUERIES.get(shape)
+    if query is None:
+        query = resolve_artifacts_query(shape)
+        _ARTIFACTS_QUERIES[shape] = query
+    return query
 
 
 def _dependency_message(prefix: str, names: Sequence[str]) -> str:
@@ -134,14 +165,17 @@ class ResolveService:
     ) -> list[schemas.Artifact]:
         db_min_version = to_db_version(min_version) if min_version is not None else None
         db_max_version = to_db_version(max_version) if max_version is not None else None
-        stmt = resolve_artifacts_query(
+        stmt = _artifacts_query(
+            QueryShape.for_request(env, db_min_version, db_max_version)
+        )
+        params = resolve_artifacts_params(
             component_name=component_name,
             env=env,
             min_version=db_min_version,
             max_version=db_max_version,
         )
 
-        rows = (await self._db_session.execute(stmt)).tuples().all()
+        rows = (await self._db_session.execute(stmt, params)).tuples().all()
         return _to_artifacts(rows, dist_url_base)
 
     async def resolve_component_targets(

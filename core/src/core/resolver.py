@@ -23,17 +23,26 @@ errors or not. A missing or incompatible root component yields no rows.
 Best effort is made to keep the query fast. It uses a single SQL query with
 a recursive CTE, lateral joins, an anti-join, and subqueries to minimize
 unnecessary work, avoid cycles, and reduce data transfer.
+
+All request-specific values are named bind parameters, so the SQL text
+varies only with a `QueryShape`: `resolve_artifacts_query(shape)` builds
+the statement and `resolve_artifacts_params(...)` supplies the values for
+one request. Building costs far more than executing, so callers are
+expected to keep one statement per shape - this module holds no cache.
 """
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any, Literal, Self
 
 from sqlalchemy import (
+    Boolean,
     Integer,
     Text,
     Tuple,
     and_,
     any_,
+    bindparam,
     func,
     literal,
     not_,
@@ -41,10 +50,10 @@ from sqlalchemy import (
     select,
     tuple_,
 )
-from sqlalchemy.dialects.postgresql import array as pg_array
+from sqlalchemy.dialects.postgresql import ARRAY, array as pg_array
 from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.base import ReadOnlyColumnCollection
-from sqlalchemy.sql.elements import KeyedColumnElement
+from sqlalchemy.sql.elements import BindParameter, KeyedColumnElement
 from sqlalchemy.sql.expression import ColumnElement
 from sqlalchemy.sql.selectable import LateralFromClause, Select
 
@@ -70,6 +79,62 @@ class Env:
     os: str
     arch: str
     constraints: Mapping[str, int | str]
+
+
+@dataclass(slots=True, frozen=True)
+class _ConstraintBinds:
+    """One environment constraint as named bind parameters."""
+    kind: BindParameter[str]
+    value: BindParameter[Any]
+    is_int: bool
+
+
+@dataclass(slots=True, frozen=True)
+class _EnvBinds:
+    """
+    The bind-parameter mirror of `Env`, used while building a statement.
+
+    Only the constraint COUNT and each value's int-vs-str kind shape the
+    SQL; everything else (os, arch, constraint names and values) is data
+    supplied at execution time, which is what lets one built statement be
+    reused across requests.
+    """
+    os: BindParameter[str]
+    arch: BindParameter[str]
+    constraints: tuple[_ConstraintBinds, ...]
+
+
+def _env_binds(constraint_kinds: tuple[bool, ...]) -> _EnvBinds:
+    """Bind-parameter env for the given per-constraint is-int layout."""
+    return _EnvBinds(
+        os=bindparam("env_os", type_=Text()),
+        arch=bindparam("env_arch", type_=Text()),
+        constraints=tuple(
+            _ConstraintBinds(
+                kind=bindparam(f"constraint_kind_{i}", type_=Text()),
+                value=bindparam(
+                    f"constraint_value_{i}",
+                    type_=Integer() if is_int else Text(),
+                ),
+                is_int=is_int,
+            )
+            for i, is_int in enumerate(constraint_kinds)
+        ),
+    )
+
+
+def _env_constraint_kinds(env: Env) -> tuple[bool, ...]:
+    """The shape-relevant part of `env.constraints`: is-int per value, in order."""
+    return tuple(isinstance(value, int) for value in env.constraints.values())
+
+
+def _env_params(env: Env) -> dict[str, Any]:
+    """Execution-time parameter values matching `_env_binds`' names."""
+    params: dict[str, Any] = {"env_os": env.os, "env_arch": env.arch}
+    for i, (kind, value) in enumerate(env.constraints.items()):
+        params[f"constraint_kind_{i}"] = kind
+        params[f"constraint_value_{i}"] = value
+    return params
 
 
 def _candidate_tuple(
@@ -167,54 +232,76 @@ def _version_prefix_lte_max(
     )
 
 
-def _bound_tuple(version: DatabaseVersionInfo) -> Tuple:
+def _bound_prefix_binds(prefix: str) -> tuple[
+    BindParameter[int], BindParameter[int], BindParameter[int]
+]:
+    """(major, minor, patch) bind parameters for one version bound."""
+    return (
+        bindparam(f"{prefix}_major", type_=Integer()),
+        bindparam(f"{prefix}_minor", type_=Integer()),
+        bindparam(f"{prefix}_patch", type_=Integer()),
+    )
+
+
+def _bound_tuple(prefix: str) -> Tuple:
     """
-    Literal comparison tuple for a fully-specified version bound, shaped
-    like `_candidate_tuple` so the two compare directly.
+    Comparison tuple of named bind parameters for one version bound,
+    shaped like `_candidate_tuple` so the two compare directly. Values
+    come from `_bound_params` at execution time.
     """
     return tuple_(
-        literal(version.major),
-        literal(version.minor),
-        literal(version.patch),
-        pg_array(version.extra, type_=Integer()),
-        literal(version.prerelease is None),
-        pg_array(version.prerelease or [], type_=Text()),
+        *_bound_prefix_binds(prefix),
+        bindparam(f"{prefix}_extra", type_=ARRAY(Integer())),
+        bindparam(f"{prefix}_stable", type_=Boolean()),
+        bindparam(f"{prefix}_prerelease", type_=ARRAY(Text())),
     )
+
+
+def _bound_params(prefix: str, version: DatabaseVersionInfo) -> dict[str, Any]:
+    """Execution-time parameter values matching `_bound_tuple`'s names."""
+    return {
+        f"{prefix}_major": version.major,
+        f"{prefix}_minor": version.minor,
+        f"{prefix}_patch": version.patch,
+        f"{prefix}_extra": version.extra,
+        f"{prefix}_stable": version.prerelease is None,
+        f"{prefix}_prerelease": version.prerelease or [],
+    }
 
 
 def _version_gte_bound(
     r: ReadOnlyColumnCollection[str, KeyedColumnElement[Release]],
-    bound: DatabaseVersionInfo,
+    prefix: str,
 ) -> ColumnElement[bool]:
-    """True if `r` is at or above the literal version bound."""
-    return _candidate_tuple(r) >= _bound_tuple(bound)
+    """True if `r` is at or above the named version bound."""
+    return _candidate_tuple(r) >= _bound_tuple(prefix)
 
 
 def _version_lte_bound(
     r: ReadOnlyColumnCollection[str, KeyedColumnElement[Release]],
-    bound: DatabaseVersionInfo,
+    prefix: str,
 ) -> ColumnElement[bool]:
-    """True if `r` is at or below the literal version bound."""
-    return _candidate_tuple(r) <= _bound_tuple(bound)
+    """True if `r` is at or below the named version bound."""
+    return _candidate_tuple(r) <= _bound_tuple(prefix)
 
 
 def _version_prefix_gte_bound(
     r: ReadOnlyColumnCollection[str, KeyedColumnElement[Release]],
-    bound: DatabaseVersionInfo,
+    prefix: str,
 ) -> ColumnElement[bool]:
     """Sargable relaxation of `_version_gte_bound` over (major, minor, patch)."""
     return tuple_(r.major, r.minor, r.patch) >= tuple_(
-        literal(bound.major), literal(bound.minor), literal(bound.patch),
+        *_bound_prefix_binds(prefix)
     )
 
 
 def _version_prefix_lte_bound(
     r: ReadOnlyColumnCollection[str, KeyedColumnElement[Release]],
-    bound: DatabaseVersionInfo,
+    prefix: str,
 ) -> ColumnElement[bool]:
     """Same as `_version_prefix_gte_bound`, for the upper bound."""
     return tuple_(r.major, r.minor, r.patch) <= tuple_(
-        literal(bound.major), literal(bound.minor), literal(bound.patch),
+        *_bound_prefix_binds(prefix)
     )
 
 
@@ -223,8 +310,8 @@ type ConstraintModel = type[TargetConstraint] | type[TargetDependencyConstraint]
 
 def _constraint_match_num(
     constraint: ConstraintModel,
-    kind: str,
-    value: int,
+    kind: ColumnElement[str],
+    value: ColumnElement[int],
 ) -> ColumnElement[bool]:
     """True if this numeric constraint kind matches and value is in range."""
     c = constraint
@@ -237,8 +324,8 @@ def _constraint_match_num(
 
 def _constraint_match_str(
     constraint: ConstraintModel,
-    kind: str,
-    value: str,
+    kind: ColumnElement[str],
+    value: ColumnElement[str],
 ) -> ColumnElement[bool]:
     """True if this string constraint kind matches the value exactly."""
     c = constraint
@@ -249,20 +336,20 @@ def _constraint_match_str(
 
 
 def _constraint_match_terms(
-    env: Env,
+    env: _EnvBinds,
     constraint: ConstraintModel,
 ) -> list[ColumnElement[bool]]:
     """One match predicate per scoped-row constraint in the environment."""
     return [
-        _constraint_match_num(constraint, kind, value)
-        if isinstance(value, int) else
-        _constraint_match_str(constraint, kind, value)
-        for kind, value in env.constraints.items()
+        _constraint_match_num(constraint, term.kind, term.value)
+        if term.is_int else
+        _constraint_match_str(constraint, term.kind, term.value)
+        for term in env.constraints
     ]
 
 
 def _constraint_actively_satisfied(
-    env: Env,
+    env: _EnvBinds,
     constraint: ConstraintModel,
 ) -> ColumnElement[bool]:
     """
@@ -278,7 +365,7 @@ def _constraint_actively_satisfied(
 def _platform_matches(
     os_column: InstrumentedAttribute[str | None],
     arch_column: InstrumentedAttribute[str | None],
-    env: Env,
+    env: _EnvBinds,
 ) -> ColumnElement[bool]:
     """True when nullable OS/arch scope applies to the environment."""
     return and_(
@@ -287,7 +374,7 @@ def _platform_matches(
     )
 
 
-def _best_target_lateral(env: Env) -> LateralFromClause:
+def _best_target_lateral(env: _EnvBinds) -> LateralFromClause:
     """
     LATERAL picking the current `Release` row's best environment-compatible
     target: most matched constraints, then a concrete platform over a
@@ -342,7 +429,7 @@ def _best_target_lateral(env: Env) -> LateralFromClause:
 
 def _resolve_best_target_for_candidates(
     candidate_cols: ReadOnlyColumnCollection[str, KeyedColumnElement[Release]],
-    env: Env,
+    env: _EnvBinds,
 ) -> LateralFromClause:
     """
     Pick the best environment-compatible target among the given candidate
@@ -479,7 +566,7 @@ def _resolve_best_target_for_candidates(
 
 def _resolve_best_target_for_component(
     component_id_expr: ColumnElement[int] | InstrumentedAttribute[int],
-    env: Env,
+    env: _EnvBinds,
 ) -> LateralFromClause:
     """Best environment-compatible target across all releases of the component."""
     r = Release
@@ -513,11 +600,14 @@ def _is_exact_pin(
 
 def _resolve_best_target_for_pin(
     component_id_expr: ColumnElement[int] | InstrumentedAttribute[int],
-    env: Env,
-    version: DatabaseVersionInfo,
+    env: _EnvBinds,
+    stable: bool,
 ) -> LateralFromClause:
     """
-    Best environment-compatible target for one exactly-pinned version.
+    Best environment-compatible target for one exactly-pinned version
+    (bind parameters `pin_major`..`pin_extra`, plus `pin_prerelease` when
+    `stable` is False - `stable` shapes the SQL as `prerelease IS NULL`,
+    which keeps the partial stable index eligible).
 
     Split from the range path twice over. Per-column equality predicates
     get accurate per-column selectivity, where the logically equivalent
@@ -534,8 +624,8 @@ def _resolve_best_target_for_pin(
 
     prerelease_match = (
         r.prerelease.is_(None)
-        if version.prerelease is None
-        else (r.prerelease == version.prerelease)
+        if stable
+        else (r.prerelease == bindparam("pin_prerelease", type_=ARRAY(Text())))
     )
 
     return (
@@ -547,10 +637,10 @@ def _resolve_best_target_for_pin(
         .join(best_target, literal(True))
         .where(
             r.component_id == component_id_expr,
-            r.major == version.major,
-            r.minor == version.minor,
-            r.patch == version.patch,
-            r.extra == version.extra,
+            r.major == bindparam("pin_major", type_=Integer()),
+            r.minor == bindparam("pin_minor", type_=Integer()),
+            r.patch == bindparam("pin_patch", type_=Integer()),
+            r.extra == bindparam("pin_extra", type_=ARRAY(Integer())),
             prerelease_match,
         )
         .order_by(
@@ -570,31 +660,25 @@ def _resolve_best_target_for_pin(
 
 def _resolve_best_target_for_release_range(
     component_id_expr: ColumnElement[int] | InstrumentedAttribute[int],
-    env: Env,
-    min_version: DatabaseVersionInfo | None,
-    max_version: DatabaseVersionInfo | None,
+    env: _EnvBinds,
+    has_min: bool,
+    has_max: bool,
 ) -> LateralFromClause:
     """
-    Best environment-compatible target among releases within [min, max].
-    Equal bounds are an exact pin and take the single-probe pin path.
+    Best environment-compatible target among releases within the bounds
+    named `min_*`/`max_*` (exact pins never reach here - they take the
+    single-probe pin path, dispatched in `resolve_artifacts_query`).
     """
-    if (
-        min_version is not None
-        and max_version is not None
-        and _is_exact_pin(min_version, max_version)
-    ):
-        return _resolve_best_target_for_pin(component_id_expr, env, min_version)
-
     r = Release
     conditions = [r.component_id == component_id_expr]
 
-    if min_version is not None:
-        conditions.append(_version_prefix_gte_bound(r.__table__.c, min_version))
-        conditions.append(_version_gte_bound(r.__table__.c, min_version))
+    if has_min:
+        conditions.append(_version_prefix_gte_bound(r.__table__.c, "min"))
+        conditions.append(_version_gte_bound(r.__table__.c, "min"))
 
-    if max_version is not None:
-        conditions.append(_version_prefix_lte_bound(r.__table__.c, max_version))
-        conditions.append(_version_lte_bound(r.__table__.c, max_version))
+    if has_max:
+        conditions.append(_version_prefix_lte_bound(r.__table__.c, "max"))
+        conditions.append(_version_lte_bound(r.__table__.c, "max"))
 
     candidates = (
         select(r)
@@ -607,7 +691,7 @@ def _resolve_best_target_for_release_range(
 
 def _resolve_best_target_for_dependency(
     component_id_expr: ColumnElement[int] | InstrumentedAttribute[int],
-    env: Env,
+    env: _EnvBinds,
     dependency: type[TargetDependency],
 ) -> LateralFromClause:
     """Best environment-compatible target for a dependency, within its version range."""
@@ -631,7 +715,7 @@ def _resolve_best_target_for_dependency(
 
 def _resolve_artifacts_query_for_target(
     root_target: LateralFromClause,
-    env: Env,
+    env: _EnvBinds,
 ) -> Select[tuple[str, str, Artifact]]:
     """
     Walk the root target's dependency tree and select matching artifacts.
@@ -710,23 +794,96 @@ def _resolve_artifacts_query_for_target(
     )
 
 
+type RootMode = Literal[
+    "latest",
+    "pin_stable",
+    "pin_prerelease",
+    "min",
+    "max",
+    "min_max",
+]
+
+
+def _root_mode(
+    min_version: DatabaseVersionInfo | None,
+    max_version: DatabaseVersionInfo | None,
+) -> RootMode:
+    """
+    Classify a request's version bounds into a root-pick strategy.
+
+    The single place that decides pin-vs-range: `QueryShape.for_request`
+    (which SQL to build) and `resolve_artifacts_params` (which binds to
+    supply) both route through here, so a statement and its parameters can
+    never disagree about which bounds the SQL names.
+    """
+    if min_version is None and max_version is None:
+        return "latest"
+
+    if (
+        min_version is not None
+        and max_version is not None
+        and _is_exact_pin(min_version, max_version)
+    ):
+        return (
+            "pin_stable" if min_version.prerelease is None else "pin_prerelease"
+        )
+
+    if min_version is not None:
+        return "min_max" if max_version is not None else "min"
+
+    return "max"
+
+
+@dataclass(slots=True, frozen=True)
+class QueryShape:
+    """
+    The discrete choices that shape the resolve query's SQL text.
+
+    Everything else about a request - component name, os/arch, constraint
+    names and values, version bound values - is a named bind parameter, so
+    all requests sharing a shape can share one built statement. Building
+    costs far more than executing, so callers serving many requests should
+    keep one statement per shape; this type is hashable to be a map key.
+    Caching is deliberately left to the caller, not done here.
+    """
+    root: RootMode
+    constraint_kinds: tuple[bool, ...] = ()
+
+    @classmethod
+    def for_request(
+        cls,
+        env: Env,
+        min_version: DatabaseVersionInfo | None = None,
+        max_version: DatabaseVersionInfo | None = None,
+    ) -> Self:
+        """The shape needed for this environment and these version bounds."""
+        return cls(
+            root=_root_mode(min_version, max_version),
+            constraint_kinds=_env_constraint_kinds(env),
+        )
+
+
 def resolve_artifacts_query(
-    component_name: str,
-    env: Env,
-    min_version: DatabaseVersionInfo | None = None,
-    max_version: DatabaseVersionInfo | None = None,
+    shape: QueryShape,
 ) -> Select[tuple[str, str, Artifact]]:
     """
-    Build a query that resolves component_name and its dependencies to
-    rows of (component name, version, artifact). If both bounds are
-    omitted, the newest compatible release is chosen; otherwise the newest
-    release within [min_version, max_version] is chosen (an exact pin is
-    min_version == max_version).
+    Build the statement for one query shape, resolving a component and its
+    dependencies to rows of (component name, version, artifact). Execute it
+    with `resolve_artifacts_params` for the same request, as
+    `session.execute(statement, parameters)`.
+
+    If the shape carries no version bounds the newest compatible release is
+    chosen; otherwise the newest release within the bounds is chosen (an
+    exact pin being equal bounds).
 
     Unresolved dependencies appear as rows with NULL version and artifact;
     conflicting dependencies are kept as well. A missing or incompatible
     root component yields an empty result.
+
+    The result depends only on `shape` and is safe to reuse; callers that
+    hold on to one must treat it as immutable.
     """
+    env = _env_binds(shape.constraint_kinds)
     comp = Component
 
     # Scalar subquery, not a CTE joined against `release`: compiles to an
@@ -734,20 +891,71 @@ def resolve_artifacts_query(
     # side of the scan below instead of the inner side of a join, which
     # preserves ix_release_semver's order for ORDER BY ... LIMIT 1.
     root_component_id = (
-        select(comp.id).where(comp.name == component_name).scalar_subquery()
+        select(comp.id)
+        .where(comp.name == bindparam("component_name", type_=Text()))
+        .scalar_subquery()
     )
 
-    if min_version is not None or max_version is not None:
-        root_target = _resolve_best_target_for_release_range(
-            component_id_expr=root_component_id,
-            env=env,
-            min_version=min_version,
-            max_version=max_version,
-        )
-    else:
-        root_target = _resolve_best_target_for_component(
-            component_id_expr=root_component_id,
-            env=env,
-        )
+    root = shape.root
+    match root:
+        case "latest":
+            root_target = _resolve_best_target_for_component(
+                component_id_expr=root_component_id,
+                env=env,
+            )
+        case "pin_stable" | "pin_prerelease":
+            root_target = _resolve_best_target_for_pin(
+                component_id_expr=root_component_id,
+                env=env,
+                stable=root == "pin_stable",
+            )
+        case _:
+            root_target = _resolve_best_target_for_release_range(
+                component_id_expr=root_component_id,
+                env=env,
+                has_min=root in ("min", "min_max"),
+                has_max=root in ("max", "min_max"),
+            )
 
     return _resolve_artifacts_query_for_target(root_target, env)
+
+
+def resolve_artifacts_params(
+    component_name: str,
+    env: Env,
+    min_version: DatabaseVersionInfo | None = None,
+    max_version: DatabaseVersionInfo | None = None,
+) -> dict[str, Any]:
+    """
+    Execution-time values for the statement built from
+    `QueryShape.for_request(env, min_version, max_version)`. Pass the same
+    arguments to both, or the statement will name binds this does not
+    supply.
+    """
+    params: dict[str, Any] = {
+        "component_name": component_name,
+        **_env_params(env),
+    }
+
+    # Which binds the statement declares follows from the mode alone, so
+    # select them by mode rather than by re-testing the bounds - that is
+    # what keeps parameters and SQL from ever disagreeing. The `is not
+    # None` guards are implied by the mode and only narrow types.
+    root = _root_mode(min_version, max_version)
+
+    if root in ("pin_stable", "pin_prerelease") and min_version is not None:
+        params |= {
+            "pin_major": min_version.major,
+            "pin_minor": min_version.minor,
+            "pin_patch": min_version.patch,
+            "pin_extra": min_version.extra,
+        }
+        if root == "pin_prerelease":
+            params["pin_prerelease"] = min_version.prerelease
+    else:
+        if root in ("min", "min_max") and min_version is not None:
+            params |= _bound_params("min", min_version)
+        if root in ("max", "min_max") and max_version is not None:
+            params |= _bound_params("max", max_version)
+
+    return params

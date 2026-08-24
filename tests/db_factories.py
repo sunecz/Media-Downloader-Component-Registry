@@ -3,7 +3,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
-from sqlalchemy import text
+from sqlalchemy import Select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.expression import ClauseElement
@@ -18,7 +18,12 @@ from core.models import (
     TargetDependencyConstraint,
 )
 from core.parser import DatabaseVersionInfo
-from core.resolver import Env, resolve_artifacts_query
+from core.resolver import (
+    Env,
+    QueryShape,
+    resolve_artifacts_params,
+    resolve_artifacts_query,
+)
 
 type ResolveRow = tuple[str, str | None, Artifact | None]
 type PlanNode = dict[str, Any]
@@ -211,6 +216,24 @@ def make_artifact(
     return artifact
 
 
+_ARTIFACTS_QUERIES: dict[QueryShape, Select[tuple[str, str, Artifact]]] = {}
+
+
+def _artifacts_query(shape: QueryShape) -> Select[tuple[str, str, Artifact]]:
+    """
+    Mirror of the API's per-shape statement map.
+
+    The perf suite times `resolve()`, so it has to reuse statements the way
+    serving does; rebuilding per call would put statement construction back
+    into every sample and the timings would stop measuring the query.
+    """
+    query = _ARTIFACTS_QUERIES.get(shape)
+    if query is None:
+        query = resolve_artifacts_query(shape)
+        _ARTIFACTS_QUERIES[shape] = query
+    return query
+
+
 def resolve(
     session: Session,
     component_name: str,
@@ -218,28 +241,35 @@ def resolve(
     min_version: DatabaseVersionInfo | None = None,
     max_version: DatabaseVersionInfo | None = None,
 ) -> list[ResolveRow]:
-    stmt = resolve_artifacts_query(
+    stmt = _artifacts_query(
+        QueryShape.for_request(env, min_version, max_version)
+    )
+    params = resolve_artifacts_params(
         component_name=component_name,
         env=env,
         min_version=min_version,
         max_version=max_version,
     )
-    return cast(list[ResolveRow], list(session.execute(stmt).tuples().all()))
-
-
-def explain_plan(session: Session, stmt: ClauseElement) -> PlanNode:
-    """Run EXPLAIN (FORMAT JSON, ANALYZE) and return the Plan subtree."""
-    sql = str(
-        stmt.compile(
-            dialect=postgresql.dialect(),
-            compile_kwargs={"literal_binds": True},
-        )
+    return cast(
+        list[ResolveRow], list(session.execute(stmt, params).tuples().all())
     )
-    rows = session.execute(
-        text(f"EXPLAIN (FORMAT JSON, ANALYZE) {sql}")
-    ).scalar_one()
+
+
+def explain_plan(
+    session: Session,
+    stmt: ClauseElement,
+    params: Mapping[str, Any] | None = None,
+) -> PlanNode:
+    """Run EXPLAIN (FORMAT JSON, ANALYZE) and return the Plan subtree."""
+    compiled = stmt.compile(dialect=postgresql.dialect())
+    static_params = cast(Mapping[str, Any], compiled.params)
+    merged = {**static_params, **(params or {})}
+    raw_cursor = session.connection().connection.cursor()
+    raw_cursor.execute(f"EXPLAIN (FORMAT JSON, ANALYZE) {compiled}", merged)
+    row = raw_cursor.fetchone()
+    assert row is not None, "EXPLAIN returned no row"
     # FORMAT JSON returns a list of one object with a "Plan" key.
-    explain_rows = cast(list[dict[str, Any]], rows)
+    explain_rows = cast(list[dict[str, Any]], row[0])
     return cast(PlanNode, explain_rows[0]["Plan"])
 
 

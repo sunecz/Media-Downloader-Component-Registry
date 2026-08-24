@@ -10,7 +10,12 @@ from core.models import Component, Release, Target
 from core.parser import DatabaseVersionInfo
 from core.resolver import (
     Env,
+    QueryShape,
+    _env_binds,  # pyright: ignore[reportPrivateUsage]
+    _env_constraint_kinds,  # pyright: ignore[reportPrivateUsage]
+    _env_params,  # pyright: ignore[reportPrivateUsage]
     _resolve_best_target_for_candidates,  # pyright: ignore[reportPrivateUsage]
+    resolve_artifacts_params,
     resolve_artifacts_query,
 )
 from .db_factories import (
@@ -297,24 +302,26 @@ def _seed_constrained_app(session: Session) -> Env:
     )
 
 
-def _best_target_stmt(env: Env) -> Select[Any]:
+def _best_target_stmt(env: Env) -> tuple[Select[Any], dict[str, Any]]:
     """Executable SELECT wrapping the best-target LATERAL (no DISTINCT aggregates)."""
     lateral = _resolve_best_target_for_candidates(
         candidate_cols=Release.__table__.c,
-        env=env,
+        env=_env_binds(_env_constraint_kinds(env)),
     )
-    return (
+    stmt = (
         select(lateral)
         .select_from(Release)
         .outerjoin(lateral, literal(True))
     )
+    return stmt, _env_params(env)
 
 
 def test_constraint_gate_uses_anti_join(db_session: Session) -> None:
     # EXPLAIN the best-target select alone - the full artifacts query's DISTINCT
     # introduces Aggregate nodes unrelated to the constraint gate.
     env = _seed_constrained_app(db_session)
-    plan = explain_plan(db_session, _best_target_stmt(env))
+    stmt, params = _best_target_stmt(env)
+    plan = explain_plan(db_session, stmt, params)
 
     anti = find_plan_nodes(plan, lambda n: n.get("Join Type") == "Anti")
     assert anti, "expected an Anti join in the plan for the constraint gate"
@@ -334,7 +341,8 @@ def test_constraint_gate_uses_anti_join(db_session: Session) -> None:
 
 def test_specificity_is_evaluated_as_subplan(db_session: Session) -> None:
     env = _seed_constrained_app(db_session)
-    plan = explain_plan(db_session, _best_target_stmt(env))
+    stmt, params = _best_target_stmt(env)
+    plan = explain_plan(db_session, stmt, params)
 
     subplans = find_plan_nodes(
         plan, lambda n: n.get("Parent Relationship") == "SubPlan"
@@ -643,13 +651,74 @@ def test_exact_pin_compiles_to_single_probe_path() -> None:
         min_version: DatabaseVersionInfo, max_version: DatabaseVersionInfo
     ) -> str:
         stmt = resolve_artifacts_query(
-            "app", LINUX, min_version=min_version, max_version=max_version
+            QueryShape.for_request(LINUX, min_version, max_version)
         )
         # The dependency walk after UNION ALL legitimately keeps its own
         # best_version probe; only the root anchor's shape is under test.
         return str(stmt.compile(dialect=postgresql.dialect())).split("UNION ALL")[0]
 
     pin = _bound(2, 0, 0)
+    cosmetic = _cosmetic_bound(2, 0, 0)
+
     assert "best_version" not in root_sql(pin, pin)
-    assert "best_version" not in root_sql(pin, _cosmetic_bound(2, 0, 0))
+    assert "best_version" not in root_sql(pin, cosmetic)
     assert "best_version" in root_sql(pin, _bound(3, 0, 0))
+
+    # Asserted on the shape too, so a classification regression for the
+    # cosmetic case names itself instead of surfacing as missing SQL.
+    assert QueryShape.for_request(LINUX, pin, cosmetic).root == "pin_stable"
+
+
+def test_every_shape_supplies_exactly_the_binds_its_sql_declares() -> None:
+    """
+    The statement and its parameters are derived from the same request by
+    two separate functions, so guard the invariant that ties them: every
+    bind the SQL names gets a value, and no value is supplied for a bind
+    the SQL does not name. A missing bind would fail at execute time; a
+    surplus one is silently ignored by SQLAlchemy and would mean the shape
+    and the parameters disagreed about which bounds apply.
+    """
+    prerelease_pin = DatabaseVersionInfo(
+        major=1, minor=2, patch=3, extra=[], prerelease=["S:rc"],
+        build=None, original="1.2.3-rc",
+    )
+    pin = _bound(1, 2, 3)
+    bounds: list[tuple[DatabaseVersionInfo | None, DatabaseVersionInfo | None]] = [
+        (None, None),                       # latest
+        (pin, pin),                         # pin_stable
+        (pin, _cosmetic_bound(1, 2, 3)),    # pin_stable, cosmetic difference
+        (prerelease_pin, prerelease_pin),   # pin_prerelease
+        (pin, None),                        # min
+        (None, pin),                        # max
+        (pin, _bound(9, 0, 0)),             # min_max
+    ]
+    envs = [
+        LINUX,
+        Env(os="windows", arch="amd64",
+            constraints={"windows_version_major": 10}),
+        Env(os="linux", arch="amd64", constraints={"distro": "alpine"}),
+    ]
+
+    for env in envs:
+        for min_version, max_version in bounds:
+            shape = QueryShape.for_request(env, min_version, max_version)
+            compiled = resolve_artifacts_query(shape).compile(
+                dialect=postgresql.dialect()
+            )
+            supplied = set(
+                resolve_artifacts_params("app", env, min_version, max_version)
+            )
+            # A declared bind with no compiled value is one awaiting a
+            # parameter; literals (LIMIT, flags) already carry theirs.
+            awaiting = {
+                name for name, value in compiled.params.items() if value is None
+            }
+
+            assert not awaiting - supplied, (
+                f"{shape} declares binds nothing supplies: "
+                f"{sorted(awaiting - supplied)}"
+            )
+            assert not supplied - set(compiled.params), (
+                f"{shape} is given parameters its SQL never names: "
+                f"{sorted(supplied - set(compiled.params))}"
+            )
