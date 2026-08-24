@@ -57,7 +57,9 @@ class ComponentController(Controller):
             "Returns a list of artifacts with download URLs and install metadata "
             "(path, digest, size, encoded size, executable flag) "
             "for the given component on the requested platform. "
-            "Omit version to resolve the best matching release. "
+            "Omit version to resolve the best matching release, pass an exact "
+            "version to pin it, or pass an inclusive range using '..' "
+            "('A..', '..A', or 'A..B') to resolve the newest release in bounds. "
             "Returns 404 if the component or platform has no match. "
             "Returns 422 if a declared dependency cannot be resolved "
             "or resolves to multiple targets."
@@ -73,12 +75,12 @@ class ComponentController(Controller):
         target_constraints_descriptor: schemas.TargetConstraintsDescriptor,
     ) -> list[schemas.Artifact]:
         dist_url_base = settings.dist_url_base
-        version = release_descriptor.version
         env = create_env(target_descriptor, target_constraints_descriptor)
 
         artifacts = await resolve_service.resolve_component_artifacts(
             component_name=component_name,
-            version=version,
+            min_version=release_descriptor.min_version,
+            max_version=release_descriptor.max_version,
             env=env,
             dist_url_base=dist_url_base,
         )

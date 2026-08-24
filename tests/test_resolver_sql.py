@@ -3,12 +3,15 @@
 from typing import Any
 
 from sqlalchemy import Select, literal, select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
 
 from core.models import Component, Release, Target
+from core.parser import DatabaseVersionInfo
 from core.resolver import (
     Env,
     _resolve_best_target_for_candidates,  # pyright: ignore[reportPrivateUsage]
+    resolve_artifacts_query,
 )
 from .db_factories import (
     ResolveRow,
@@ -545,3 +548,108 @@ def test_no_version_path_considers_all_releases(db_session: Session) -> None:
     artifact = rows[0][2]
     assert artifact is not None
     assert artifact.storage_path == "app-old-alpine"
+
+
+# ---------------------------------------------------------------------------
+# Root version range (?version=A.. / ..A / A..B, and the exact pin A..A)
+# ---------------------------------------------------------------------------
+
+
+def _bound(major: int, minor: int, patch: int) -> DatabaseVersionInfo:
+    return DatabaseVersionInfo(
+        major=major, minor=minor, patch=patch, extra=[],
+        prerelease=None, build=None, original=f"{major}.{minor}.{patch}",
+    )
+
+
+def test_version_range_min_only_picks_newest_at_or_above(db_session: Session) -> None:
+    _lib_with_releases(
+        db_session, [(1, 0, 0), (2, 0, 0), (3, 0, 0)], lib_name="app",
+    )
+
+    rows = resolve(db_session, "app", LINUX, min_version=_bound(2, 0, 0))
+    assert [r[1] for r in rows] == ["3.0.0"]
+
+
+def test_version_range_max_only_picks_newest_at_or_below(db_session: Session) -> None:
+    _lib_with_releases(
+        db_session, [(1, 0, 0), (2, 0, 0), (3, 0, 0)], lib_name="app",
+    )
+
+    rows = resolve(db_session, "app", LINUX, max_version=_bound(2, 0, 0))
+    assert [r[1] for r in rows] == ["2.0.0"]
+
+
+def test_version_range_min_and_max_picks_newest_in_bounds(db_session: Session) -> None:
+    _lib_with_releases(
+        db_session, [(1, 0, 0), (2, 0, 0), (3, 0, 0), (4, 0, 0)], lib_name="app",
+    )
+
+    rows = resolve(
+        db_session, "app", LINUX,
+        min_version=_bound(2, 0, 0), max_version=_bound(3, 0, 0),
+    )
+    assert [r[1] for r in rows] == ["3.0.0"]
+
+
+def test_version_range_exact_pin_matches_equality(db_session: Session) -> None:
+    _lib_with_releases(
+        db_session, [(1, 0, 0), (2, 0, 0), (3, 0, 0)], lib_name="app",
+    )
+
+    rows = resolve(
+        db_session, "app", LINUX,
+        min_version=_bound(2, 0, 0), max_version=_bound(2, 0, 0),
+    )
+    assert [r[1] for r in rows] == ["2.0.0"]
+
+
+def test_version_range_outside_all_releases_returns_no_rows(db_session: Session) -> None:
+    _lib_with_releases(db_session, [(1, 0, 0), (2, 0, 0)], lib_name="app")
+
+    rows = resolve(db_session, "app", LINUX, min_version=_bound(3, 0, 0))
+    assert rows == []
+
+
+def _cosmetic_bound(major: int, minor: int, patch: int) -> DatabaseVersionInfo:
+    """Same version tuple as `_bound`, differing only in build/original."""
+    return DatabaseVersionInfo(
+        major=major, minor=minor, patch=patch, extra=[], prerelease=None,
+        build="b1", original=f"v{major}.{minor}.{patch}+b1",
+    )
+
+
+def test_version_range_pin_ignores_cosmetic_bound_differences(
+    db_session: Session,
+) -> None:
+    _lib_with_releases(
+        db_session, [(1, 0, 0), (2, 0, 0), (3, 0, 0)], lib_name="app",
+    )
+
+    rows = resolve(
+        db_session, "app", LINUX,
+        min_version=_bound(2, 0, 0), max_version=_cosmetic_bound(2, 0, 0),
+    )
+    assert [r[1] for r in rows] == ["2.0.0"]
+
+
+def test_exact_pin_compiles_to_single_probe_path() -> None:
+    """
+    An exact pin must skip the two-phase best-version probe (no
+    `best_version` lateral in the root anchor), including when the bounds
+    differ only cosmetically; a genuine range keeps the two-phase shape.
+    """
+    def root_sql(
+        min_version: DatabaseVersionInfo, max_version: DatabaseVersionInfo
+    ) -> str:
+        stmt = resolve_artifacts_query(
+            "app", LINUX, min_version=min_version, max_version=max_version
+        )
+        # The dependency walk after UNION ALL legitimately keeps its own
+        # best_version probe; only the root anchor's shape is under test.
+        return str(stmt.compile(dialect=postgresql.dialect())).split("UNION ALL")[0]
+
+    pin = _bound(2, 0, 0)
+    assert "best_version" not in root_sql(pin, pin)
+    assert "best_version" not in root_sql(pin, _cosmetic_bound(2, 0, 0))
+    assert "best_version" in root_sql(pin, _bound(3, 0, 0))

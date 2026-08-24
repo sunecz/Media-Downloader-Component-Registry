@@ -8,7 +8,8 @@ class Model(msgspec.Struct, omit_defaults=True):
 
 
 class ReleaseDescriptor(Model):
-    version: VersionInfo | None
+    min_version: VersionInfo | None = None
+    max_version: VersionInfo | None = None
 
 
 class TargetDescriptor(Model):

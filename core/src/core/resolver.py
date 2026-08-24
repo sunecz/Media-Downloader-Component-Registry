@@ -2,15 +2,16 @@
 Resolve a component (and its dependencies) to environment-compatible artifacts.
 
 Given a component name, an environment (OS, architecture, optional extra
-constraints), and an optional version, `resolve_artifacts_query` builds a single
-SQL query that picks a root target, then walks dependencies recursively.
+constraints), and an optional inclusive version range (min/max), `resolve_
+artifacts_query` builds a single SQL query that picks a root target, then
+walks dependencies recursively. An exact pin is a range with `min == max`.
 
 Among matching targets, newest release wins, then constraint specificity,
 then a concrete platform over a wildcard, then target ID. Version comparison
 is lexicographic across numeric fields, stability, and prerelease.
 
 NULL os/arch means platform-agnostic for both targets and dependency edges;
-NULL version-bound columns mean unbounded. A target is eligible only if every
+an absent version bound means unbounded. A target is eligible only if every
 extra constraint it declares is satisfied by the environment. More matching
 constraints make a target more specific. Dependency edges whose platform or
 constraints do not match are pruned before traversal.
@@ -28,6 +29,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from sqlalchemy import (
+    Integer,
     Text,
     Tuple,
     and_,
@@ -165,6 +167,57 @@ def _version_prefix_lte_max(
     )
 
 
+def _bound_tuple(version: DatabaseVersionInfo) -> Tuple:
+    """
+    Literal comparison tuple for a fully-specified version bound, shaped
+    like `_candidate_tuple` so the two compare directly.
+    """
+    return tuple_(
+        literal(version.major),
+        literal(version.minor),
+        literal(version.patch),
+        pg_array(version.extra, type_=Integer()),
+        literal(version.prerelease is None),
+        pg_array(version.prerelease or [], type_=Text()),
+    )
+
+
+def _version_gte_bound(
+    r: ReadOnlyColumnCollection[str, KeyedColumnElement[Release]],
+    bound: DatabaseVersionInfo,
+) -> ColumnElement[bool]:
+    """True if `r` is at or above the literal version bound."""
+    return _candidate_tuple(r) >= _bound_tuple(bound)
+
+
+def _version_lte_bound(
+    r: ReadOnlyColumnCollection[str, KeyedColumnElement[Release]],
+    bound: DatabaseVersionInfo,
+) -> ColumnElement[bool]:
+    """True if `r` is at or below the literal version bound."""
+    return _candidate_tuple(r) <= _bound_tuple(bound)
+
+
+def _version_prefix_gte_bound(
+    r: ReadOnlyColumnCollection[str, KeyedColumnElement[Release]],
+    bound: DatabaseVersionInfo,
+) -> ColumnElement[bool]:
+    """Sargable relaxation of `_version_gte_bound` over (major, minor, patch)."""
+    return tuple_(r.major, r.minor, r.patch) >= tuple_(
+        literal(bound.major), literal(bound.minor), literal(bound.patch),
+    )
+
+
+def _version_prefix_lte_bound(
+    r: ReadOnlyColumnCollection[str, KeyedColumnElement[Release]],
+    bound: DatabaseVersionInfo,
+) -> ColumnElement[bool]:
+    """Same as `_version_prefix_gte_bound`, for the upper bound."""
+    return tuple_(r.major, r.minor, r.patch) <= tuple_(
+        literal(bound.major), literal(bound.minor), literal(bound.patch),
+    )
+
+
 type ConstraintModel = type[TargetConstraint] | type[TargetDependencyConstraint]
 
 
@@ -234,31 +287,56 @@ def _platform_matches(
     )
 
 
-def _candidate_release(
-    component_id_expr: ColumnElement[int] | InstrumentedAttribute[int],
-    version: DatabaseVersionInfo,
-) -> Select[tuple[Release]]:
-    """Select the single release of the component that matches version exactly."""
+def _best_target_lateral(env: Env) -> LateralFromClause:
+    """
+    LATERAL picking the current `Release` row's best environment-compatible
+    target: most matched constraints, then a concrete platform over a
+    wildcard, then lowest target id. Produces no row when the release has
+    no compatible target.
+    """
+    t = Target
+    c = TargetConstraint
     r = Release
 
-    prerelease_match = (
-        r.prerelease.is_(None)
-        if version.prerelease is None
-        else (r.prerelease == version.prerelease)
+    sat = _constraint_actively_satisfied(env, c)
+
+    # Gate: exclude any target that declares a constraint the request does not
+    # actively satisfy. Expressed as NOT EXISTS so PostgreSQL uses an anti-join
+    # that short-circuits on the first unsatisfied constraint.
+    constraint_fail = select(1).where(c.target_id == t.id, not_(sat))
+
+    # Specificity score: among targets that pass the Gate, every declared
+    # constraint is satisfied, so this counts how many constraint rows
+    # the target declares. Correlated scalar subquery so PostgreSQL keeps
+    # it as a SubPlan instead of aggregating in the main plan.
+    specificity = (
+        select(func.count(c.id))
+        .where(c.target_id == t.id, sat)
+        .correlate(t)
+        .scalar_subquery()
     )
 
     return (
-        select(r)
-        .where(
-            r.component_id == component_id_expr,
-            r.major == version.major,
-            r.minor == version.minor,
-            r.patch == version.patch,
-            r.extra == version.extra,
-            prerelease_match,
+        select(
+            t.id.label("target_id"),
+            specificity.label("spec"),
+            t.os.isnot(None).label("has_os"),
+            t.arch.isnot(None).label("has_arch"),
         )
-        .order_by(r.id.asc())
+        .where(
+            t.release_id == r.id,
+            _platform_matches(t.os, t.arch, env),
+            ~constraint_fail.exists(),
+        )
+        .order_by(
+            specificity.desc(),
+            t.os.isnot(None).desc(),
+            t.arch.isnot(None).desc(),
+            t.id.asc(),
+        )
+        .correlate(r)
         .limit(1)
+        .lateral("best_target")
     )
 
 
@@ -289,6 +367,17 @@ def _resolve_best_target_for_candidates(
     Correct because max over (release, target) pairs equals max over each
     release's own best target: phase 1 finds the winning version, phase 2
     finds the best pair within it using the same tie-break keys.
+
+    Phase 2 re-fetches from `Release` directly - by the winning row's own
+    component_id and version tuple, both carried through phase 1's output -
+    rather than re-scanning `candidate_cols`: the winning tuple is already
+    guaranteed to satisfy whatever built `candidate_cols`, so re-applying
+    that predicate here is redundant - and when it's a literal-bounded
+    version range, PostgreSQL's selectivity estimate for the row-comparison
+    predicate is bad enough (estimated from the leading column only) to
+    lose the index entirely here, since unlike phase 1 there's no
+    ORDER BY/LIMIT to force an index-ordered scan regardless of the
+    estimate.
     """
     t = Target
     c = TargetConstraint
@@ -300,17 +389,6 @@ def _resolve_best_target_for_candidates(
     # actively satisfy. Expressed as NOT EXISTS so PostgreSQL uses an anti-join
     # that short-circuits on the first unsatisfied constraint.
     constraint_fail = select(1).where(c.target_id == t.id, not_(sat))
-
-    # Specificity score: among targets that pass the Gate, every declared
-    # constraint is satisfied, so this counts how many constraint rows
-    # the target declares. Correlated scalar subquery so PostgreSQL keeps
-    # it as a SubPlan instead of aggregating in the main plan.
-    specificity = (
-        select(func.count(c.id))
-        .where(c.target_id == t.id, sat)
-        .correlate(t)
-        .scalar_subquery()
-    )
 
     # Phase 1: does this release have a compatible target?
     target_exists = (
@@ -327,6 +405,7 @@ def _resolve_best_target_for_candidates(
 
     best_version = (
         select(
+            r.component_id,
             r.major,
             r.minor,
             r.patch,
@@ -348,45 +427,27 @@ def _resolve_best_target_for_candidates(
     )
     bv = best_version.c
 
-    # Phase 2: best (release, target) pair within the winning version's tie group.
-    best_target = (
-        select(
-            t.id.label("target_id"),
-            specificity.label("spec"),
-            t.os.isnot(None).label("has_os"),
-            t.arch.isnot(None).label("has_arch"),
-        )
-        .where(
-            t.release_id == r.id,
-            _platform_matches(t.os, t.arch, env),
-            ~constraint_fail.exists(),
-        )
-        .order_by(
-            specificity.desc(),
-            t.os.isnot(None).desc(),
-            t.arch.isnot(None).desc(),
-            t.id.asc(),
-        )
-        .correlate(r.id.table)
-        .limit(1)
-        .lateral("best_target")
-    )
+    # Phase 2: best (release, target) pair within the winning version's tie
+    # group, re-fetched straight from Release (see docstring).
+    r2 = Release
+    best_target = _best_target_lateral(env)
     bt = best_target.c
 
     best_pair = (
         select(
-            r.component_id,
-            r.id.label("release_id"),
+            r2.component_id,
+            r2.id.label("release_id"),
             bt.target_id,
         )
         .join(best_target, literal(True))
         .where(
-            r.major == bv.major,
-            r.minor == bv.minor,
-            r.patch == bv.patch,
-            r.extra == bv.extra,
-            r.prerelease.is_(None) == bv.stable,
-            r.prerelease.is_not_distinct_from(bv.prerelease),
+            r2.component_id == bv.component_id,
+            r2.major == bv.major,
+            r2.minor == bv.minor,
+            r2.patch == bv.patch,
+            r2.extra == bv.extra,
+            r2.prerelease.is_(None) == bv.stable,
+            r2.prerelease.is_not_distinct_from(bv.prerelease),
         )
         .order_by(
             bt.spec.desc(),
@@ -394,6 +455,11 @@ def _resolve_best_target_for_candidates(
             bt.has_arch.desc(),
             bt.target_id.asc(),
         )
+        # Release appears again in the enclosing artifacts query (the final
+        # outer join that renders versions); keep this subquery's Release in
+        # its own FROM instead of letting auto-correlation fold it into an
+        # outer reference.
+        .correlate_except(r2)
         .limit(1)
         .lateral("best_pair")
     )
@@ -426,18 +492,117 @@ def _resolve_best_target_for_component(
     return _resolve_best_target_for_candidates(candidates.c, env)
 
 
-def _resolve_best_target_for_release(
+def _is_exact_pin(
+    min_version: DatabaseVersionInfo,
+    max_version: DatabaseVersionInfo,
+) -> bool:
+    """
+    True when the bounds pin one exact version: equal on every field the
+    match predicates filter on. `build` and `original` are cosmetic here -
+    resolution never filters on them - so bounds differing only there
+    still pin.
+    """
+    return (
+        min_version.major == max_version.major
+        and min_version.minor == max_version.minor
+        and min_version.patch == max_version.patch
+        and min_version.extra == max_version.extra
+        and min_version.prerelease == max_version.prerelease
+    )
+
+
+def _resolve_best_target_for_pin(
     component_id_expr: ColumnElement[int] | InstrumentedAttribute[int],
     env: Env,
     version: DatabaseVersionInfo,
 ) -> LateralFromClause:
-    """Best environment-compatible target for a pinned version of the component."""
-    root_release = (
-        _candidate_release(component_id_expr, version)
-        .cte("candidate_release")
+    """
+    Best environment-compatible target for one exactly-pinned version.
+
+    Split from the range path twice over. Per-column equality predicates
+    get accurate per-column selectivity, where the logically equivalent
+    `>=`/`<=` row-comparison pair is estimated from its leading column only
+    - bad enough to cost the scan its index on a large catalog. And with
+    every candidate sharing the pinned version tuple, the two-phase
+    best-version probe in `_resolve_best_target_for_candidates` cannot
+    change the answer, so a single release probe with the same target
+    tie-breaks replaces both phases.
+    """
+    r = Release
+    best_target = _best_target_lateral(env)
+    bt = best_target.c
+
+    prerelease_match = (
+        r.prerelease.is_(None)
+        if version.prerelease is None
+        else (r.prerelease == version.prerelease)
     )
 
-    return _resolve_best_target_for_candidates(root_release.c, env)
+    return (
+        select(
+            r.component_id,
+            r.id.label("release_id"),
+            bt.target_id,
+        )
+        .join(best_target, literal(True))
+        .where(
+            r.component_id == component_id_expr,
+            r.major == version.major,
+            r.minor == version.minor,
+            r.patch == version.patch,
+            r.extra == version.extra,
+            prerelease_match,
+        )
+        .order_by(
+            bt.spec.desc(),
+            bt.has_os.desc(),
+            bt.has_arch.desc(),
+            bt.target_id.asc(),
+        )
+        # Same as phase 2 of `_resolve_best_target_for_candidates`: Release
+        # appears again in the enclosing artifacts query, so keep this
+        # subquery's Release in its own FROM.
+        .correlate_except(r)
+        .limit(1)
+        .lateral()
+    )
+
+
+def _resolve_best_target_for_release_range(
+    component_id_expr: ColumnElement[int] | InstrumentedAttribute[int],
+    env: Env,
+    min_version: DatabaseVersionInfo | None,
+    max_version: DatabaseVersionInfo | None,
+) -> LateralFromClause:
+    """
+    Best environment-compatible target among releases within [min, max].
+    Equal bounds are an exact pin and take the single-probe pin path.
+    """
+    if (
+        min_version is not None
+        and max_version is not None
+        and _is_exact_pin(min_version, max_version)
+    ):
+        return _resolve_best_target_for_pin(component_id_expr, env, min_version)
+
+    r = Release
+    conditions = [r.component_id == component_id_expr]
+
+    if min_version is not None:
+        conditions.append(_version_prefix_gte_bound(r.__table__.c, min_version))
+        conditions.append(_version_gte_bound(r.__table__.c, min_version))
+
+    if max_version is not None:
+        conditions.append(_version_prefix_lte_bound(r.__table__.c, max_version))
+        conditions.append(_version_lte_bound(r.__table__.c, max_version))
+
+    candidates = (
+        select(r)
+        .where(*conditions)
+        .subquery("candidate_release_range")
+    )
+
+    return _resolve_best_target_for_candidates(candidates.c, env)
 
 
 def _resolve_best_target_for_dependency(
@@ -548,12 +713,15 @@ def _resolve_artifacts_query_for_target(
 def resolve_artifacts_query(
     component_name: str,
     env: Env,
-    version: DatabaseVersionInfo | None = None,
+    min_version: DatabaseVersionInfo | None = None,
+    max_version: DatabaseVersionInfo | None = None,
 ) -> Select[tuple[str, str, Artifact]]:
     """
     Build a query that resolves component_name and its dependencies to
-    rows of (component name, version, artifact). If version is omitted,
-    the newest compatible release is chosen.
+    rows of (component name, version, artifact). If both bounds are
+    omitted, the newest compatible release is chosen; otherwise the newest
+    release within [min_version, max_version] is chosen (an exact pin is
+    min_version == max_version).
 
     Unresolved dependencies appear as rows with NULL version and artifact;
     conflicting dependencies are kept as well. A missing or incompatible
@@ -569,11 +737,12 @@ def resolve_artifacts_query(
         select(comp.id).where(comp.name == component_name).scalar_subquery()
     )
 
-    if version is not None:
-        root_target = _resolve_best_target_for_release(
+    if min_version is not None or max_version is not None:
+        root_target = _resolve_best_target_for_release_range(
             component_id_expr=root_component_id,
             env=env,
-            version=version,
+            min_version=min_version,
+            max_version=max_version,
         )
     else:
         root_target = _resolve_best_target_for_component(

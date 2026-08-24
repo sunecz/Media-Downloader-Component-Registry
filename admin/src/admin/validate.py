@@ -10,7 +10,8 @@ import re
 from pathlib import Path
 
 from admin.errors import ValidationError
-from core.version import SemIdent, VersionInfo, parse_version
+from core.version import VersionInfo, parse_version
+from core.version import version_sort_key as version_sort_key
 
 # ---------------------------------------------------------------------------
 # Allowlists
@@ -70,35 +71,6 @@ def validate_version(version_str: str) -> VersionInfo:
         )
 
     return info
-
-
-def version_sort_key(version: VersionInfo) -> tuple[
-    int, int, int, tuple[int, ...], bool, tuple[tuple[int, int | str], ...]
-]:
-    """Lexicographic key matching resolver order (numeric, then stable, then prerelease)."""
-    prerelease: tuple[tuple[int, int | str], ...]
-    if version.prerelease is None:
-        prerelease = ()
-    else:
-        encoded: list[tuple[int, int | str]] = []
-        for ident in version.prerelease:
-            encoded.append(_prerelease_sort_ident(ident))
-        prerelease = tuple(encoded)
-
-    return (
-        version.major,
-        version.minor,
-        version.patch,
-        tuple(version.extra),
-        version.prerelease is None,
-        prerelease,
-    )
-
-
-def _prerelease_sort_ident(ident: SemIdent) -> tuple[int, int | str]:
-    if isinstance(ident, int):
-        return (0, ident)
-    return (1, ident)
 
 
 def validate_target(os_val: str | None, arch_val: str | None) -> None:

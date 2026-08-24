@@ -8,7 +8,7 @@ Skipped by default (bulk-inserts hundreds of thousands of rows). Run with:
 -s shows progress/timing live; not needed to run the tests.
 
 Each test checks two things: the plan shape via a non-executing
-`EXPLAIN (FORMAT JSON)` (catches a wide `release`/`target` seq scan - the
+`EXPLAIN (FORMAT JSON)` (catches any `release`/`target` seq scan - the
 machine-independent half of "did this regress"), and real end-to-end
 timing via an actual `resolve()` call, so a regression that only slows
 PostgreSQL's planning phase doesn't slip through. Timing uses a generous
@@ -65,9 +65,6 @@ LINUX = Env(os="linux", arch="amd64", constraints={})
 # Wide margin either way without being loose enough to stop catching them.
 _FAST_SECONDS = 0.5
 
-# Legitimate scans here touch a few dozen rows at most; a regression touches
-# ~the whole synthetic backlog - orders of magnitude past this.
-_WIDE_SCAN_ROWS = 10_000
 
 _BACKLOG_COUNT = 1_000_000
 _BACKLOG_NAME = "perf-shared-backlog"
@@ -187,14 +184,18 @@ def _time_resolution(
     session: Session,
     component_name: str,
     env: Env,
-    version: DatabaseVersionInfo | None,
+    min_version: DatabaseVersionInfo | None,
+    max_version: DatabaseVersionInfo | None,
 ) -> tuple[list[ResolveRow], float]:
     """
     Real end-to-end resolution - the cost an actual caller pays, not
     just PostgreSQL's internal execution-phase timer.
     """
     start = time.perf_counter()
-    rows = resolve(session, component_name, env, version=version)
+    rows = resolve(
+        session, component_name, env,
+        min_version=min_version, max_version=max_version,
+    )
     elapsed = time.perf_counter() - start
     return rows, elapsed
 
@@ -203,13 +204,17 @@ def _assert_fast_and_narrow(
     session: Session,
     component_name: str,
     env: Env,
-    version: DatabaseVersionInfo | None = None,
+    min_version: DatabaseVersionInfo | None = None,
+    max_version: DatabaseVersionInfo | None = None,
 ) -> list[ResolveRow]:
     stmt = resolve_artifacts_query(
-        component_name=component_name, env=env, version=version
+        component_name=component_name, env=env,
+        min_version=min_version, max_version=max_version,
     )
     plan = _plan_shape(session, stmt)
-    rows, elapsed = _time_resolution(session, component_name, env, version)
+    rows, elapsed = _time_resolution(
+        session, component_name, env, min_version, max_version,
+    )
     logger.info("resolve(%r) ran in %.1fms", component_name, elapsed * 1000)
 
     assert elapsed < _FAST_SECONDS, (
@@ -218,18 +223,21 @@ def _assert_fast_and_narrow(
         "scanning proportional to catalog size rather than the winning row"
     )
 
-    wide_scans = find_plan_nodes(
+    # Flag ANY seq scan on these tables - legitimate plans only ever reach
+    # release/target through indexed per-row probes. Deliberately not
+    # filtered on the estimated Plan Rows: a selectivity misestimate can
+    # plan a full seq scan while estimating almost no rows survive its
+    # filter, which is exactly the regression this guards against.
+    seq_scans = find_plan_nodes(
         plan,
         lambda n: n.get("Node Type") in {"Seq Scan", "Parallel Seq Scan"}
-        and n.get("Relation Name") in {"release", "target"}
-        and n.get("Plan Rows", 0) > _WIDE_SCAN_ROWS,
+        and n.get("Relation Name") in {"release", "target"},
     )
-    assert not wide_scans, (
+    assert not seq_scans, (
         f"resolving {component_name!r} would sequentially scan "
-        f"~{[n.get('Plan Rows') for n in wide_scans]} rows of "
-        f"{[n.get('Relation Name') for n in wide_scans]} - the fix that "
+        f"{[n.get('Relation Name') for n in seq_scans]} - the fix that "
         "keeps target/release reachable only via an indexed, per-row "
-        f"probe has regressed:\n{wide_scans}"
+        f"probe has regressed:\n{seq_scans}"
     )
 
     return rows
@@ -372,5 +380,33 @@ def test_pinned_version_pick_stays_fast(
         major=1, minor=99, patch=0, extra=[], prerelease=None, build=None,
         original=winner.original,
     )
-    rows = _assert_fast_and_narrow(db_session, app.name, LINUX, version)
+    rows = _assert_fast_and_narrow(
+        db_session, app.name, LINUX, min_version=version, max_version=version,
+    )
     _assert_resolved(rows, app.name, winner.original)
+
+
+def test_version_range_pick_stays_fast(
+    db_session: Session,
+    perf_backlog: PerfBacklog,
+) -> None:
+    """
+    A genuine range (bounds differ, so no pin fast path). The
+    row-comparison bounds carry poor selectivity estimates (PostgreSQL
+    reads them from the leading column only), which must not cost any
+    phase its index - phase 2 especially, which has no ORDER BY ... LIMIT
+    to force an ordered index scan regardless of the estimate.
+    """
+    app = _shared_component(db_session, perf_backlog)
+
+    def bound(patch: int) -> DatabaseVersionInfo:
+        return DatabaseVersionInfo(
+            major=1, minor=0, patch=patch, extra=[], prerelease=None,
+            build=None, original=f"1.0.{patch}",
+        )
+
+    rows = _assert_fast_and_narrow(
+        db_session, app.name, LINUX,
+        min_version=bound(400_000), max_version=bound(600_000),
+    )
+    _assert_resolved(rows, app.name, "perf-synthetic-600000")

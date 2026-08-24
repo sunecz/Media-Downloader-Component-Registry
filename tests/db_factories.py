@@ -215,12 +215,14 @@ def resolve(
     session: Session,
     component_name: str,
     env: Env,
-    version: DatabaseVersionInfo | None = None,
+    min_version: DatabaseVersionInfo | None = None,
+    max_version: DatabaseVersionInfo | None = None,
 ) -> list[ResolveRow]:
     stmt = resolve_artifacts_query(
         component_name=component_name,
         env=env,
-        version=version,
+        min_version=min_version,
+        max_version=max_version,
     )
     return cast(list[ResolveRow], list(session.execute(stmt).tuples().all()))
 

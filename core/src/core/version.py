@@ -225,6 +225,73 @@ def parse_version(text: str) -> VersionInfo:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(slots=True, frozen=True)
+class VersionRange:
+    min: VersionInfo | None
+    max: VersionInfo | None
+
+
+def parse_version_range(text: str) -> VersionRange:
+    """
+    Parse a version or an inclusive range using `..`:
+      "A"    -> min=A, max=A   (exact pin)
+      "A.."  -> min=A, max=None
+      "..A"  -> min=None, max=A
+      "A..B" -> min=A, max=B
+
+    Raises ValueError if the range syntax itself is malformed (a second
+    `..` separator, or both bounds empty).
+    """
+    if ".." not in text:
+        version = parse_version(text)
+        return VersionRange(min=version, max=version)
+
+    left, _, right = text.partition("..")
+    if ".." in right:
+        raise ValueError(
+            f"invalid version range {text!r}: too many '..' separators"
+        )
+
+    min_version = parse_version(left) if left else None
+    max_version = parse_version(right) if right else None
+
+    if min_version is None and max_version is None:
+        raise ValueError(
+            f"invalid version range {text!r}: both bounds are empty"
+        )
+
+    return VersionRange(min=min_version, max=max_version)
+
+
+def version_sort_key(version: VersionInfo) -> tuple[
+    int, int, int, tuple[int, ...], bool, tuple[tuple[int, int | str], ...]
+]:
+    """Lexicographic key matching resolver order (numeric, then stable, then prerelease)."""
+    prerelease: tuple[tuple[int, int | str], ...]
+    if version.prerelease is None:
+        prerelease = ()
+    else:
+        encoded: list[tuple[int, int | str]] = []
+        for ident in version.prerelease:
+            encoded.append(_prerelease_sort_ident(ident))
+        prerelease = tuple(encoded)
+
+    return (
+        version.major,
+        version.minor,
+        version.patch,
+        tuple(version.extra),
+        version.prerelease is None,
+        prerelease,
+    )
+
+
+def _prerelease_sort_ident(ident: SemIdent) -> tuple[int, int | str]:
+    if isinstance(ident, int):
+        return (0, ident)
+    return (1, ident)
+
+
 def format_version(version: VersionInfo) -> str:
     """
     Render a parsed version to its canonical string form.

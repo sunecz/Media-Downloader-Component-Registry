@@ -127,15 +127,18 @@ class ResolveService:
     async def resolve_component_artifacts(
         self,
         component_name: str,
-        version: VersionInfo | None,
+        min_version: VersionInfo | None,
+        max_version: VersionInfo | None,
         env: Env,
         dist_url_base: str,
     ) -> list[schemas.Artifact]:
-        db_version = to_db_version(version) if version is not None else None
+        db_min_version = to_db_version(min_version) if min_version is not None else None
+        db_max_version = to_db_version(max_version) if max_version is not None else None
         stmt = resolve_artifacts_query(
             component_name=component_name,
             env=env,
-            version=db_version,
+            min_version=db_min_version,
+            max_version=db_max_version,
         )
 
         rows = (await self._db_session.execute(stmt)).tuples().all()

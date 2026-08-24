@@ -1,4 +1,13 @@
-from core.version import ParsedAs, SemIdent, VersionInfo, format_version, parse_version
+import pytest
+
+from core.version import (
+    ParsedAs,
+    SemIdent,
+    VersionInfo,
+    format_version,
+    parse_version,
+    parse_version_range,
+)
 
 
 def check(
@@ -277,3 +286,42 @@ def test_format_version_includes_prerelease_and_build() -> None:
 
 def test_format_version_includes_extra_segments() -> None:
     assert format_version(parse_version("122.0.6261.111")) == "122.0.6261.111"
+
+
+# ------------------------------------------------------------------
+# Version range tests
+# ------------------------------------------------------------------
+
+
+def test_version_range_exact_pin() -> None:
+    r = parse_version_range("1.2.3")
+    assert r.min == parse_version("1.2.3")
+    assert r.max == parse_version("1.2.3")
+
+
+def test_version_range_min_only() -> None:
+    r = parse_version_range("1.2.3..")
+    assert r.min == parse_version("1.2.3")
+    assert r.max is None
+
+
+def test_version_range_max_only() -> None:
+    r = parse_version_range("..1.2.3")
+    assert r.min is None
+    assert r.max == parse_version("1.2.3")
+
+
+def test_version_range_min_and_max() -> None:
+    r = parse_version_range("1.0.0..2.0.0")
+    assert r.min == parse_version("1.0.0")
+    assert r.max == parse_version("2.0.0")
+
+
+def test_version_range_rejects_empty_range() -> None:
+    with pytest.raises(ValueError, match="both bounds are empty"):
+        parse_version_range("..")
+
+
+def test_version_range_rejects_too_many_separators() -> None:
+    with pytest.raises(ValueError, match="too many '..' separators"):
+        parse_version_range("1.0.0..2.0.0..3.0.0")
