@@ -31,13 +31,13 @@ import io
 import os
 import sys
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import msgspec
 
-from admin.config import ConstraintConfig, UploadConfig
+from admin.config import ConstraintConfig, UploadCommand
 from admin.errors import StorageError, ValidationError
 from admin.validate import (
     validate_artifact_path,
@@ -194,7 +194,7 @@ def _constraint_dict(c: ConstraintConfig) -> dict[str, object]:
     return msgspec.to_builtins(c, str_keys=True, order="deterministic")
 
 
-def constraints_variant_segment(config: UploadConfig) -> str:
+def constraints_variant_segment(constraints: Sequence[ConstraintConfig]) -> str:
     """
     Return the path segment that distinguishes constraint sets on disk.
 
@@ -202,11 +202,11 @@ def constraints_variant_segment(config: UploadConfig) -> str:
     `c-` followed by the first 16 hex chars of `SHA-256` over a canonical JSON
     payload with stable ordering and versioned schema.
     """
-    if not config.target.constraints:
+    if not constraints:
         return "base"
 
     items = sorted(
-        (_constraint_dict(c) for c in config.target.constraints),
+        (_constraint_dict(c) for c in constraints),
         key=lambda d: _CONSTRAINT_JSON.encode(d),
     )
 
@@ -218,25 +218,32 @@ def constraints_variant_segment(config: UploadConfig) -> str:
 
 
 def platform_path_segment(value: str | None) -> str:
-    """Storage/URL token for one OS or arch side; NULL becomes `any`."""
+    """Storage/URL token for one OS or arch side; SQL NULL becomes `any`."""
     return "any" if value is None else value
 
 
-def target_storage_relative_suffix(config: UploadConfig) -> list[str]:
+def target_storage_relative_suffix(
+    component: str,
+    canonical_version: str,
+    os: str | None,
+    arch: str | None,
+    constraints: Sequence[ConstraintConfig],
+) -> list[str]:
     """
     Posix path under the storage root to this upload's variant directory.
 
     Return `<component>/<version>/<os-arch>/<variant>` where `version` is the
-    canonical parsed form, each NULL OS/arch side is `any`, and `variant`
-    is from `constraints_variant_segment`.
+    canonical parsed form, each unrestricted OS/arch side (SQL NULL / CLI
+    `any`) becomes the path token `any`, and `variant` is from
+    `constraints_variant_segment`.
     """
-    os_seg = platform_path_segment(config.target.os)
-    arch_seg = platform_path_segment(config.target.arch)
+    os_seg = platform_path_segment(os)
+    arch_seg = platform_path_segment(arch)
     return [
-        config.component,
-        config.canonical_version,
+        component,
+        canonical_version,
         f"{os_seg}-{arch_seg}",
-        constraints_variant_segment(config),
+        constraints_variant_segment(constraints),
     ]
 
 
@@ -245,7 +252,7 @@ def target_storage_dir(storage_base: Path, relative_suffix: list[str]) -> Path:
     return storage_base.joinpath(*relative_suffix)
 
 
-def _prune_empty_directories(
+def prune_empty_directories(
     target_dir: Path,
     *,
     storage_base: Path,
@@ -302,7 +309,7 @@ def _unlink_staging_paths(paths: Iterable[Path]) -> None:
 
 def prepare_artifacts(
     tmp_dir: Path,
-    config: UploadConfig,
+    cmd: UploadCommand,
     storage_base: Path,
     algo: Algorithms = GZIP_SHA256,
 ) -> list[StagedArtifact]:
@@ -321,7 +328,7 @@ def prepare_artifacts(
 
     `algo` selects the hash function and compression codec.
 
-    When `config.filename` is set, the upload must contain exactly one file.
+    When `cmd.filename` is set, the upload must contain exactly one file.
     That name replaces the tar-relative path for both `install_path` and
     `storage_path`.
 
@@ -332,12 +339,18 @@ def prepare_artifacts(
     filename override is used with more than one file.
     Raises `StorageError` on filesystem errors.
     """
-    rel_suffix = target_storage_relative_suffix(config)
+    rel_suffix = target_storage_relative_suffix(
+        cmd.component,
+        cmd.canonical_version,
+        cmd.target.os,
+        cmd.target.arch,
+        cmd.target.constraints,
+    )
     target_dir = target_storage_dir(storage_base, rel_suffix)
     suffix = algo.compressed_suffix
 
-    base_install_path = validate_base_install_path(config.base_install_path)
-    filename = validate_filename(config.filename)
+    base_install_path = validate_base_install_path(cmd.base_install_path)
+    filename = validate_filename(cmd.filename)
     sources = [path for path in sorted(tmp_dir.rglob("*")) if path.is_file()]
     if filename and len(sources) != 1:
         raise ValidationError(
@@ -423,7 +436,7 @@ def prepare_artifacts(
             ))
     except Exception:
         _unlink_staging_paths(created_staging)
-        _prune_empty_directories(target_dir, storage_base=storage_base)
+        prune_empty_directories(target_dir, storage_base=storage_base)
         raise
 
     return staged
@@ -473,7 +486,7 @@ def commit_artifacts(
                 f"Failed to remove orphan artifact {existing}: {exc}"
             ) from exc
 
-    _prune_empty_directories(target_dir, storage_base=storage_base)
+    prune_empty_directories(target_dir, storage_base=storage_base)
 
 
 def rollback_artifacts(
@@ -490,4 +503,4 @@ def rollback_artifacts(
     """
     staging_paths = [artifact.staging_path for artifact in staged]
     _unlink_staging_paths(staging_paths)
-    _prune_empty_directories(target_dir, storage_base=storage_base)
+    prune_empty_directories(target_dir, storage_base=storage_base)

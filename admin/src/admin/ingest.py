@@ -31,7 +31,7 @@ from admin.config import (
     DependencyConfig,
     RangeConstraintConfig,
     StrConstraintConfig,
-    UploadConfig,
+    UploadCommand,
 )
 from admin.errors import DatabaseError, ValidationError
 from admin.storage import StagedArtifact
@@ -144,19 +144,13 @@ def _constraint_match_predicate(c: ConstraintConfig) -> ColumnElement[bool]:
             )
 
 
-def _delete_targets_with_matching_constraint_set(
-    session: Session,
-    release_id: int,
-    os: str | None,
-    arch: str | None,
+def _constraint_set_match_filters(
     constraints: list[ConstraintConfig],
-) -> None:
+) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
     """
-    Delete targets whose constraint set exactly equals the incoming set.
+    Correlated predicates on `Target` for exact constraint-set equality.
 
-    Set equality is enforced purely in SQL:
-    - every existing row must match one expected constraint
-    - and row count must equal expected count
+    Returns `(no_unmatched_row, count_equals_expected)`.
     """
     expected_count = len(constraints)
     expected_match = (
@@ -179,17 +173,84 @@ def _delete_targets_with_matching_constraint_set(
         .where(TargetConstraint.target_id == Target.id)
         .scalar_subquery()
     )
+    return ~mismatch_exists.exists(), row_count == expected_count
 
+
+def _delete_targets_with_matching_constraint_set(
+    session: Session,
+    release_id: int,
+    os: str | None,
+    arch: str | None,
+    constraints: list[ConstraintConfig],
+) -> None:
+    """
+    Delete targets whose constraint set exactly equals the incoming set.
+
+    Set equality is enforced purely in SQL:
+    - every existing row must match one expected constraint
+    - and row count must equal expected count
+    """
+    no_mismatch, count_ok = _constraint_set_match_filters(constraints)
     session.execute(
         delete(Target)
         .where(
             Target.release_id == release_id,
             Target.os == os,
             Target.arch == arch,
-            ~mismatch_exists.exists(),
-            row_count == expected_count,
+            no_mismatch,
+            count_ok,
         )
     )
+
+
+def find_targets_with_matching_constraint_set(
+    session: Session,
+    release_id: int,
+    os: str | None,
+    arch: str | None,
+    constraints: list[ConstraintConfig],
+) -> list[Target]:
+    """Return targets whose constraint set exactly equals `constraints`."""
+    no_mismatch, count_ok = _constraint_set_match_filters(constraints)
+    return list(session.scalars(
+        select(Target)
+        .where(
+            Target.release_id == release_id,
+            Target.os == os,
+            Target.arch == arch,
+            no_mismatch,
+            count_ok,
+        )
+    ).all())
+
+
+def match_release(
+    session: Session,
+    component_id: int,
+    version_str: str,
+) -> Release | None:
+    """
+    Return the release of `component_id` whose parsed version equals `version_str`.
+
+    Matching ignores the original string and compares the parsed
+    major/minor/patch/extra/prerelease fields.
+    """
+    db_version = to_db_version(parse_version(version_str))
+    prerelease_filter = (
+        Release.prerelease.is_(None)
+        if db_version.prerelease is None
+        else Release.prerelease == db_version.prerelease
+    )
+    return session.scalars(
+        select(Release).where(
+            Release.component_id == component_id,
+            Release.major == db_version.major,
+            Release.minor == db_version.minor,
+            Release.patch == db_version.patch,
+            Release.extra == (db_version.extra or []),
+            prerelease_filter,
+        )
+    ).one_or_none()
 
 
 # ---------------------------------------------------------------------------
@@ -313,9 +374,14 @@ def _insert_dependency(
 # Main ingest function
 # ---------------------------------------------------------------------------
 
+def _require_active_transaction(session: Session) -> None:
+    if not session.in_transaction():
+        raise RuntimeError("ingest requires an active database transaction")
+
+
 def ingest(
     session: Session,
-    config: UploadConfig,
+    cmd: UploadCommand,
     db_version: DatabaseVersionInfo,
     staged: list[StagedArtifact],
 ) -> None:
@@ -341,8 +407,9 @@ def ingest(
     Raises `ValidationError` for semantic problems (e.g. unknown dependency).
     Raises `DatabaseError` for unexpected DB errors.
     """
+    _require_active_transaction(session)
     try:
-        _ingest_impl(session, config, db_version, staged)
+        _ingest_impl(session, cmd, db_version, staged)
     except (ValidationError, DatabaseError):
         raise
     except Exception as exc:
@@ -353,39 +420,25 @@ def ingest(
 
 def _ingest_impl(
     session: Session,
-    config: UploadConfig,
+    cmd: UploadCommand,
     db_version: DatabaseVersionInfo,
     staged: list[StagedArtifact],
 ) -> None:
     # 1. Fetch the component first so routine uploads do not consume a
     #    sequence value.
     component = session.scalars(
-        select(Component).where(Component.name == config.component)
+        select(Component)
+        .where(Component.name == cmd.component)
     ).one_or_none()
 
     if component is None:
-        component = Component(name=config.component)
+        component = Component(name=cmd.component)
         session.add(component)
         session.flush()
 
     # 2. Find release that has the same parsed version, regardless of
     #    the original string.
-    prerelease_filter = (
-        Release.prerelease.is_(None)
-        if db_version.prerelease is None
-        else Release.prerelease == db_version.prerelease
-    )
-
-    release = session.scalars(
-        select(Release).where(
-            Release.component_id == component.id,
-            Release.major == db_version.major,
-            Release.minor == db_version.minor,
-            Release.patch == db_version.patch,
-            Release.extra == (db_version.extra or []),
-            prerelease_filter,
-        )
-    ).one_or_none()
+    release = match_release(session, component.id, cmd.version)
 
     if release is None:
         release = Release(
@@ -405,27 +458,27 @@ def _ingest_impl(
     _delete_targets_with_matching_constraint_set(
         session,
         release.id,
-        config.target.os,
-        config.target.arch,
-        config.target.constraints,
+        cmd.target.os,
+        cmd.target.arch,
+        cmd.target.constraints,
     )
     session.flush()
 
     # 4. Insert target.
     target = Target(
         release_id=release.id,
-        os=config.target.os,
-        arch=config.target.arch,
+        os=cmd.target.os,
+        arch=cmd.target.arch,
     )
     session.add(target)
     session.flush()
 
     # 5. Insert constraints.
-    for constraint in config.target.constraints:
+    for constraint in cmd.target.constraints:
         _insert_constraint(session, target.id, constraint)
 
     # 6. Insert dependencies.
-    for dep in config.dependencies:
+    for dep in cmd.dependencies:
         _insert_dependency(session, target.id, dep)
 
     # 7. Insert artifacts.

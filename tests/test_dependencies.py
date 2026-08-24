@@ -16,8 +16,8 @@ from admin.config import (
     RangeConstraintConfig,
     StrConstraintConfig,
     TargetConfig,
-    UploadConfig,
-    parse_config,
+    UploadCommand,
+    parse_command,
 )
 from admin.errors import ValidationError
 from admin.ingest import ingest
@@ -30,7 +30,7 @@ from cli.args import (
     parse_args,
     parse_dependency,
 )
-from cli.protocol import build_config
+from cli.protocol import build_upload_config
 from core.models import (
     Artifact,
     Component,
@@ -69,11 +69,18 @@ def _args(**overrides: object) -> argparse.Namespace:
 
 def _upload_payload(dependencies: object) -> bytes:
     return json.dumps({
+        "command": "upload",
         "component": "app",
         "version": "1.0.0",
         "target": {"os": "linux", "arch": "amd64"},
         "dependencies": dependencies,
     }).encode()
+
+
+def _parse_upload(dependencies: object) -> UploadCommand:
+    parsed = parse_command(_upload_payload(dependencies))
+    assert isinstance(parsed, UploadCommand)
+    return parsed
 
 
 def _ingest(
@@ -83,14 +90,14 @@ def _ingest(
     component: str = "app",
     version: str = "1.0.0",
 ) -> TargetDependency:
-    config = UploadConfig(
+    cmd = UploadCommand(
         component=component,
         version=version,
         canonical_version=version,
         target=TargetConfig(os="linux", arch="amd64"),
         dependencies=dependencies,
     )
-    ingest(session, config, to_db_version(parse_version(version)), [])
+    ingest(session, cmd, to_db_version(parse_version(version)), [])
     return session.scalars(select(TargetDependency)).one()
 
 
@@ -164,7 +171,7 @@ def test_parse_dependency_scope_and_constraints() -> None:
             StrConstraintArg("channel", "desktop:preview#1"),
         ),
     )
-    assert parse_dependency("null/arm64@ffmpeg") == ExactDependencyArg(
+    assert parse_dependency("any/arm64@ffmpeg") == ExactDependencyArg(
         "ffmpeg", None, None, None, "arm64"
     )
     assert parse_dependency("windows/@ffmpeg") == ExactDependencyArg(
@@ -263,7 +270,7 @@ def test_upload_help_mentions_dependency_forms() -> None:
 
 
 def test_build_config_emits_exact_pin() -> None:
-    cfg = build_config(_args(dependency=[
+    cfg = build_upload_config(_args(dependency=[
         ExactDependencyArg("ffmpeg", "7", True),
     ]))
     assert cfg["dependencies"] == [
@@ -272,14 +279,14 @@ def test_build_config_emits_exact_pin() -> None:
 
 
 def test_build_config_omits_unrestricted_stability() -> None:
-    cfg = build_config(_args(dependency=[
+    cfg = build_upload_config(_args(dependency=[
         ExactDependencyArg("ffmpeg", "7", None),
     ]))
     assert cfg["dependencies"] == [{"component": "ffmpeg", "version": "7"}]
 
 
 def test_build_config_emits_component_only_without_bounds() -> None:
-    cfg = build_config(_args(dependency=[
+    cfg = build_upload_config(_args(dependency=[
         ExactDependencyArg("plugin", None, None),
         RangeDependencyArg("other", None, None, None, None),
     ]))
@@ -290,7 +297,7 @@ def test_build_config_emits_component_only_without_bounds() -> None:
 
 
 def test_build_config_emits_one_sided_ranges() -> None:
-    cfg = build_config(_args(dependency=[
+    cfg = build_upload_config(_args(dependency=[
         RangeDependencyArg("plugin", None, "0.2.9", None, None),
         RangeDependencyArg("plugin", "0.2.10", None, True, None),
     ]))
@@ -306,7 +313,7 @@ def test_build_config_emits_one_sided_ranges() -> None:
 
 
 def test_build_config_emits_scoped_dependency_constraints() -> None:
-    cfg = build_config(_args(dependency=[
+    cfg = build_upload_config(_args(dependency=[
         ExactDependencyArg(
             "lib-a",
             "2.0.0",
@@ -346,9 +353,9 @@ def test_build_config_emits_scoped_dependency_constraints() -> None:
 
 
 def test_parse_config_accepts_legacy_exact_pin() -> None:
-    cfg = parse_config(_upload_payload([
+    cfg = _parse_upload([
         {"component": "ffmpeg", "version": "7", "require_stable": True},
-    ]))
+    ])
     dep = cfg.dependencies[0]
     assert dep.component == "ffmpeg"
     assert dep.version == "7"
@@ -358,19 +365,19 @@ def test_parse_config_accepts_legacy_exact_pin() -> None:
 
 
 def test_parse_config_normalizes_any_false_to_unrestricted() -> None:
-    cfg = parse_config(_upload_payload([
+    cfg = _parse_upload([
         {"component": "ffmpeg", "version": "7", "require_stable": False},
-    ]))
+    ])
     assert cfg.dependencies[0].require_stable is None
 
 
 def test_parse_config_accepts_component_only_and_ranges() -> None:
-    cfg = parse_config(_upload_payload([
+    cfg = _parse_upload([
         {"component": "plugin"},
         {"component": "plugin", "min": None, "max": "0.2.9"},
         {"component": "plugin", "min": "0.2.10", "max": None},
         {"component": "plugin", "min": None, "max": None},
-    ]))
+    ])
     assert cfg.dependencies[0].version is None
     assert cfg.dependencies[0].min is None
     assert cfg.dependencies[1].max == "0.2.9"
@@ -381,32 +388,32 @@ def test_parse_config_accepts_component_only_and_ranges() -> None:
 
 def test_parse_config_rejects_mixed_exact_and_range() -> None:
     with pytest.raises(ValidationError, match="cannot be combined"):
-        parse_config(_upload_payload([
+        parse_command(_upload_payload([
             {"component": "plugin", "version": "0.2.9", "max": "0.2.10"},
         ]))
 
 
 def test_parse_config_rejects_invalid_bound_and_inverted_range() -> None:
     with pytest.raises(ValidationError, match="could not be parsed"):
-        parse_config(_upload_payload([
+        parse_command(_upload_payload([
             {"component": "plugin", "min": "not-a-version", "max": None},
         ]))
     with pytest.raises(ValidationError, match="greater than max"):
-        parse_config(_upload_payload([
+        parse_command(_upload_payload([
             {"component": "plugin", "min": "0.2.10", "max": "0.2.9"},
         ]))
 
 
 def test_parse_config_allows_equal_inclusive_bounds() -> None:
-    cfg = parse_config(_upload_payload([
+    cfg = _parse_upload([
         {"component": "plugin", "min": "0.2.9", "max": "0.2.9"},
-    ]))
+    ])
     assert cfg.dependencies[0].min == "0.2.9"
     assert cfg.dependencies[0].max == "0.2.9"
 
 
 def test_parse_config_accepts_scoped_dependency_constraints() -> None:
-    cfg = parse_config(_upload_payload([{
+    cfg = _parse_upload([{
         "component": "plugin",
         "os": "windows",
         "arch": None,
@@ -416,7 +423,7 @@ def test_parse_config_accepts_scoped_dependency_constraints() -> None:
             "min": 10,
             "max": None,
         }],
-    }]))
+    }])
     dep = cfg.dependencies[0]
     assert dep.os == "windows"
     assert dep.arch is None
@@ -450,7 +457,7 @@ def test_parse_config_validates_dependency_constraints(
     message: str,
 ) -> None:
     with pytest.raises(ValidationError, match=message):
-        parse_config(_upload_payload([{
+        parse_command(_upload_payload([{
             "component": "plugin",
             "constraints": constraints,
         }]))
@@ -464,29 +471,30 @@ def test_parse_config_validates_dependency_constraints(
 def test_ingest_existing_component_does_not_consume_component_ids(
     db_session: Session,
 ) -> None:
-    def upload(component: str, version: str) -> None:
-        config = UploadConfig(
-            component=component,
-            version=version,
-            canonical_version=version,
-            target=TargetConfig(os="linux", arch="amd64"),
+    with db_session.begin():
+        def upload(component: str, version: str) -> None:
+            cmd = UploadCommand(
+                component=component,
+                version=version,
+                canonical_version=version,
+                target=TargetConfig(os="linux", arch="amd64"),
+            )
+            ingest(db_session, cmd, to_db_version(parse_version(version)), [])
+
+        upload("sequence-a", "1.0.0")
+        first_id = db_session.scalar(
+            select(Component.id).where(Component.name == "sequence-a")
         )
-        ingest(db_session, config, to_db_version(parse_version(version)), [])
+        assert first_id is not None
 
-    upload("sequence-a", "1.0.0")
-    first_id = db_session.scalar(
-        select(Component.id).where(Component.name == "sequence-a")
-    )
-    assert first_id is not None
+        upload("sequence-a", "2.0.0")
+        upload("sequence-a", "3.0.0")
+        upload("sequence-b", "1.0.0")
 
-    upload("sequence-a", "2.0.0")
-    upload("sequence-a", "3.0.0")
-    upload("sequence-b", "1.0.0")
-
-    second_id = db_session.scalar(
-        select(Component.id).where(Component.name == "sequence-b")
-    )
-    assert second_id == first_id + 1
+        second_id = db_session.scalar(
+            select(Component.id).where(Component.name == "sequence-b")
+        )
+        assert second_id == first_id + 1
 
 
 def test_ingest_exact_pin_copies_both_sides(db_session: Session) -> None:
@@ -530,14 +538,14 @@ def test_ingest_one_sided_range_nulls_unbounded_side(db_session: Session) -> Non
     assert upper.max_extra is None
 
     lower_component = make_component(db_session, "plugin-b")
-    config = UploadConfig(
+    cmd = UploadCommand(
         component="app-b",
         version="1.0.0",
         canonical_version="1.0.0",
         target=TargetConfig(os="linux", arch="amd64"),
         dependencies=[DependencyConfig(component="plugin-b", min="0.2.10")],
     )
-    ingest(db_session, config, to_db_version(parse_version("1.0.0")), [])
+    ingest(db_session, cmd, to_db_version(parse_version("1.0.0")), [])
     lower = db_session.scalars(
         select(TargetDependency).where(
             TargetDependency.component_id == lower_component.id
@@ -607,16 +615,17 @@ def test_cli_config_to_ingest_supports_two_scoped_edges(
         "--component", "app",
         "--version", "1.0.0",
         "--dependency",
-        "windows/null@plugin#windows_version_major:<=9",
+        "windows/any@plugin#windows_version_major:<=9",
         "--dependency",
-        "windows/null@plugin#windows_version_major:>=10",
+        "windows/any@plugin#windows_version_major:>=10",
         "file.bin",
     ])
-    config = parse_config(json.dumps(build_config(args)).encode())
+    cmd = parse_command(json.dumps(build_upload_config(args)).encode())
+    assert isinstance(cmd, UploadCommand)
     ingest(
         db_session,
-        config,
-        to_db_version(parse_version(config.version)),
+        cmd,
+        to_db_version(parse_version(cmd.version)),
         [],
     )
 
@@ -745,44 +754,45 @@ def test_ingest_replace_same_variant_cascades_removed_artifacts(
     db_session: Session,
 ) -> None:
     """Replacing A+B with A deletes the old Target; CASCADE drops B's row."""
-    config = UploadConfig(
-        component="app",
-        version="1.0.0",
-        canonical_version="1.0.0",
-        target=TargetConfig(os="linux", arch="amd64"),
-    )
-    version = to_db_version(parse_version("1.0.0"))
-    staged_ab = [
-        _staged_artifact("app/1.0.0/linux-amd64/base/a.gz", "a"),
-        _staged_artifact("app/1.0.0/linux-amd64/base/b.gz", "b"),
-    ]
-    ingest(db_session, config, version, staged_ab)
-    db_session.flush()
+    with db_session.begin():
+        cmd = UploadCommand(
+            component="app",
+            version="1.0.0",
+            canonical_version="1.0.0",
+            target=TargetConfig(os="linux", arch="amd64"),
+        )
+        version = to_db_version(parse_version("1.0.0"))
+        staged_ab = [
+            _staged_artifact("app/1.0.0/linux-amd64/base/a.gz", "a"),
+            _staged_artifact("app/1.0.0/linux-amd64/base/b.gz", "b"),
+        ]
+        ingest(db_session, cmd, version, staged_ab)
+        db_session.flush()
 
-    targets = db_session.scalars(select(Target)).all()
-    assert len(targets) == 1
-    old_target_id = targets[0].id
-    paths = {
-        row.storage_path
-        for row in db_session.scalars(select(Artifact)).all()
-    }
-    assert paths == {
-        "app/1.0.0/linux-amd64/base/a.gz",
-        "app/1.0.0/linux-amd64/base/b.gz",
-    }
+        targets = db_session.scalars(select(Target)).all()
+        assert len(targets) == 1
+        old_target_id = targets[0].id
+        paths = {
+            row.storage_path
+            for row in db_session.scalars(select(Artifact)).all()
+        }
+        assert paths == {
+            "app/1.0.0/linux-amd64/base/a.gz",
+            "app/1.0.0/linux-amd64/base/b.gz",
+        }
 
-    staged_a = [
-        _staged_artifact("app/1.0.0/linux-amd64/base/a.gz", "a"),
-    ]
-    ingest(db_session, config, version, staged_a)
-    db_session.flush()
+        staged_a = [
+            _staged_artifact("app/1.0.0/linux-amd64/base/a.gz", "a"),
+        ]
+        ingest(db_session, cmd, version, staged_a)
+        db_session.flush()
 
-    targets = db_session.scalars(select(Target)).all()
-    assert len(targets) == 1
-    assert targets[0].id != old_target_id
+        targets = db_session.scalars(select(Target)).all()
+        assert len(targets) == 1
+        assert targets[0].id != old_target_id
 
-    artifacts = db_session.scalars(select(Artifact)).all()
-    assert len(artifacts) == 1
-    assert artifacts[0].storage_path == "app/1.0.0/linux-amd64/base/a.gz"
-    assert artifacts[0].target_id == targets[0].id
-    assert db_session.get(Target, old_target_id) is None
+        artifacts = db_session.scalars(select(Artifact)).all()
+        assert len(artifacts) == 1
+        assert artifacts[0].storage_path == "app/1.0.0/linux-amd64/base/a.gz"
+        assert artifacts[0].target_id == targets[0].id
+        assert db_session.get(Target, old_target_id) is None

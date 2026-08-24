@@ -8,16 +8,18 @@ import struct
 from typing import Any
 
 from cli.args import (
+    ConstraintArg,
+    EntityIdSpec,
+    EntityKeySpec,
     ExactDependencyArg,
     RangeConstraintArg,
     RangeDependencyArg,
+    StoragePathSpec,
     StrConstraintArg,
 )
 
 
-def _constraint_config(
-    constraint: RangeConstraintArg | StrConstraintArg,
-) -> dict[str, Any]:
+def _constraint_config(constraint: ConstraintArg) -> dict[str, Any]:
     """Convert a parsed constraint to its protocol representation."""
     match constraint:
         case StrConstraintArg(name=name, value=value):
@@ -26,8 +28,8 @@ def _constraint_config(
             return {"type": "range", "name": name, "min": min, "max": max}
 
 
-def build_config(args: argparse.Namespace) -> dict[str, Any]:
-    """Build the JSON configuration object from parsed args."""
+def build_upload_config(args: argparse.Namespace) -> dict[str, Any]:
+    """Build the JSON configuration object for `cr upload`."""
     constraints = [_constraint_config(c) for c in args.constraint]
 
     dependencies: list[dict[str, Any]] = []
@@ -79,6 +81,7 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         dependencies.append(row)
 
     return {
+        "command": "upload",
         "component": args.component,
         "version": args.version,
         "target": {
@@ -90,6 +93,73 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         "filename": args.filename,
         "dependencies": dependencies,
     }
+
+
+def _spec_fields(args: argparse.Namespace) -> dict[str, Any]:
+    """Translate a parsed entity/artifact spec into protocol fields."""
+    spec = args.spec
+    if spec is None:
+        return {}
+    match spec:
+        case EntityIdSpec(id=id):
+            return {"id": id}
+        case EntityKeySpec(
+            component=component,
+            version=version,
+            platform=platform,
+            constraints=constraints,
+        ):
+            fields: dict[str, Any] = {"component": component}
+            if version is not None:
+                fields["version"] = version
+            if args.entity == "target":
+                assert platform is not None
+                os, arch = platform
+                fields["os"] = os
+                fields["arch"] = arch
+                if constraints:
+                    fields["constraints"] = [
+                        _constraint_config(constraint)
+                        for constraint in constraints
+                    ]
+            return fields
+        case StoragePathSpec(path=path):
+            return {"storage_path": path}
+        case _:
+            raise TypeError(f"unexpected spec type: {type(spec)!r}")
+
+
+def _query_config(
+    command: str,
+    args: argparse.Namespace,
+    *,
+    include_json: bool = False,
+) -> dict[str, Any]:
+    config: dict[str, Any] = {
+        "command": command,
+        "entity": args.entity,
+        **_spec_fields(args),
+    }
+    if include_json:
+        config["json"] = args.json
+    if command == "delete":
+        config["force"] = bool(getattr(args, "force", False))
+    return config
+
+
+def build_delete_config(args: argparse.Namespace) -> dict[str, Any]:
+    """Build the JSON configuration object for `cr delete`."""
+    return _query_config("delete", args)
+
+
+def build_list_config(args: argparse.Namespace) -> dict[str, Any]:
+    """Build the JSON configuration object for `cr list`."""
+    return _query_config("list", args, include_json=True)
+
+
+def build_info_config(args: argparse.Namespace) -> dict[str, Any]:
+    """Build the JSON configuration object for `cr info`."""
+    return _query_config("info", args, include_json=True)
 
 
 def frame_header_and_config(config: dict[str, Any]) -> bytes:

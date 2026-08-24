@@ -24,3 +24,13 @@ class StorageError(AdminError):
 class DatabaseError(AdminError):
     """Raised when a database operation fails during ingest."""
     exit_code = 13
+
+
+class NotFoundError(AdminError):
+    """Raised when no row matches the given id or natural key."""
+    exit_code = 14
+
+
+class AmbiguousError(AdminError):
+    """Raised when a natural-key target lookup matches more than one row."""
+    exit_code = 15

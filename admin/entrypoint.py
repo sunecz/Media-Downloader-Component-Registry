@@ -7,8 +7,9 @@ CLI via:
 
     ssh <host> /opt/cr/admin/entrypoint.py
 
-Reads the framed upload stream from `stdin` and exits with the pipeline's exit
-code so that the CLI can detect and report failures.
+Reads a framed command stream from `stdin` (`upload`, `delete`, `list`, or
+`info`) and exits with the pipeline's exit code so that the CLI can detect
+and report failures.
 """
 
 import sys

@@ -103,11 +103,11 @@ def _prerelease_sort_ident(ident: SemIdent) -> tuple[int, int | str]:
 
 def validate_target(os_val: str | None, arch_val: str | None) -> None:
     """
-    Ensure `os_val` and `arch_val` are known platform identifiers or NULL.
+    Ensure `os_val` and `arch_val` are known platform identifiers.
 
-    `None` means a platform-agnostic wildcard. Empty strings and the
-    storage sentinel `any` are rejected. Raises `ValidationError` for
-    unknown values.
+    `None` means a platform-agnostic wildcard (CLI token `any`, SQL NULL).
+    Empty strings and the literal storage sentinel `any` are rejected.
+    Raises `ValidationError` for unknown values.
     """
     _validate_platform_side(os_val, "OS", _KNOWN_OS)
     _validate_platform_side(arch_val, "arch", _KNOWN_ARCH)
@@ -125,7 +125,7 @@ def _validate_platform_side(
     if value == "any":
         raise ValidationError(
             f"Target {label} {value!r} is reserved for platform-agnostic "
-            "storage paths; omit the value or pass null instead"
+            "storage paths; omit the field (CLI token: any) instead"
         )
     if value not in known:
         raise ValidationError(

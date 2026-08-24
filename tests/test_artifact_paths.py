@@ -1,3 +1,4 @@
+from core.version import format_version, parse_version
 import argparse
 from pathlib import Path
 
@@ -7,8 +8,8 @@ from admin.config import (
     RangeConstraintConfig,
     StrConstraintConfig,
     TargetConfig,
-    UploadConfig,
-    parse_config,
+    UploadCommand,
+    parse_command,
 )
 from admin.errors import StorageError, ValidationError
 from admin.storage import (
@@ -22,25 +23,45 @@ from admin.storage import (
     target_storage_relative_suffix,
 )
 from admin.validate import validate_base_install_path, validate_filename
-from cli.protocol import build_config
-from core.version import format_version, parse_version
+from cli.protocol import build_upload_config
+
+
+def _parse_upload(raw: bytes) -> UploadCommand:
+    parsed = parse_command(raw)
+    assert isinstance(parsed, UploadCommand)
+    return parsed
+
+
+def _suffix(cmd: UploadCommand) -> list[str]:
+    return target_storage_relative_suffix(
+        cmd.component,
+        cmd.canonical_version,
+        cmd.target.os,
+        cmd.target.arch,
+        cmd.target.constraints,
+    )
+
+
+def _variant(cmd: UploadCommand) -> str:
+    return constraints_variant_segment(cmd.target.constraints)
+
 
 _BASE = "ffmpeg/1.0.0/linux-amd64/base"
 
 
-def _variant_dir(storage_base: Path, config: UploadConfig | None = None) -> Path:
-    cfg = config if config is not None else _upload_config()
-    return target_storage_dir(storage_base, target_storage_relative_suffix(cfg))
+def _variant_dir(storage_base: Path, cmd: UploadCommand | None = None) -> Path:
+    cfg = cmd if cmd is not None else _upload_config()
+    return target_storage_dir(storage_base, _suffix(cfg))
 
 
 def _rollback(
     staged: list[StagedArtifact],
     storage_base: Path,
-    config: UploadConfig | None = None,
+    cmd: UploadCommand | None = None,
 ) -> None:
     rollback_artifacts(
         staged,
-        _variant_dir(storage_base, config),
+        _variant_dir(storage_base, cmd),
         storage_base
     )
 
@@ -67,8 +88,8 @@ def _upload_config(
     base_install_path: str = "",
     filename: str = "",
     version: str = "1.0.0",
-) -> UploadConfig:
-    return UploadConfig(
+) -> UploadCommand:
+    return UploadCommand(
         component="ffmpeg",
         version=version,
         canonical_version=format_version(parse_version(version)),
@@ -90,7 +111,7 @@ def test_cli_build_config_includes_base_install_path() -> None:
         dependency=[],
     )
 
-    config = build_config(args)
+    config = build_upload_config(args)
     assert config["base_install_path"] == "resources"
     assert config["filename"] == ""
 
@@ -107,16 +128,17 @@ def test_cli_build_config_includes_filename() -> None:
         dependency=[],
     )
 
-    config = build_config(args)
+    config = build_upload_config(args)
     assert config["filename"] == "concrete-name.jar"
     assert config["base_install_path"] == "resources/plugin"
 
 
 def test_parse_config_defaults_base_install_path() -> None:
     raw = (
-        b'{"component":"ffmpeg","version":"1.0.0","target":{"os":"linux","arch":"amd64"}}'
+        b'{"command":"upload","component":"ffmpeg","version":"1.0.0",'
+        b'"target":{"os":"linux","arch":"amd64"}}'
     )
-    parsed = parse_config(raw)
+    parsed = _parse_upload(raw)
     assert parsed.base_install_path == ""
     assert parsed.filename == ""
     assert parsed.canonical_version == "1.0.0"
@@ -124,21 +146,21 @@ def test_parse_config_defaults_base_install_path() -> None:
 
 def test_parse_config_accepts_filename() -> None:
     raw = (
-        b'{"component":"ffmpeg","version":"1.0.0",'
+        b'{"command":"upload","component":"ffmpeg","version":"1.0.0",'
         b'"target":{"os":"linux","arch":"amd64"},'
         b'"filename":"concrete-name.jar"}'
     )
-    parsed = parse_config(raw)
+    parsed = _parse_upload(raw)
     assert parsed.filename == "concrete-name.jar"
 
 
 def test_parse_config_rejects_unparseable_version() -> None:
     raw = (
-        b'{"component":"ffmpeg","version":"not-a-version",'
+        b'{"command":"upload","component":"ffmpeg","version":"not-a-version",'
         b'"target":{"os":"linux","arch":"amd64"}}'
     )
     with pytest.raises(ValidationError, match="could not be parsed"):
-        parse_config(raw)
+        parse_command(raw)
 
 
 def test_validate_base_install_path_normalizes_backslashes() -> None:
@@ -299,11 +321,11 @@ def test_prepare_artifacts_sets_gzip_member_filename_to_original_name(
 
 
 def test_constraints_variant_segment_base_when_empty() -> None:
-    assert constraints_variant_segment(_upload_config()) == "base"
+    assert _variant(_upload_config()) == "base"
 
 
 def test_constraints_variant_segment_order_invariant() -> None:
-    a = UploadConfig(
+    a = UploadCommand(
         component="ffmpeg",
         version="1.0.0",
         canonical_version="1.0.0",
@@ -316,7 +338,7 @@ def test_constraints_variant_segment_order_invariant() -> None:
             ],
         ),
     )
-    b = UploadConfig(
+    b = UploadCommand(
         component="ffmpeg",
         version="1.0.0",
         canonical_version="1.0.0",
@@ -329,11 +351,11 @@ def test_constraints_variant_segment_order_invariant() -> None:
             ],
         ),
     )
-    assert constraints_variant_segment(a) == constraints_variant_segment(b)
+    assert _variant(a) == _variant(b)
 
 
 def test_constraints_variant_segment_differs_when_constraints_differ() -> None:
-    loose = UploadConfig(
+    loose = UploadCommand(
         component="ffmpeg",
         version="1.0.0",
         canonical_version="1.0.0",
@@ -344,7 +366,7 @@ def test_constraints_variant_segment_differs_when_constraints_differ() -> None:
                 name="windows_major", min=10, max=None)],
         ),
     )
-    tight = UploadConfig(
+    tight = UploadCommand(
         component="ffmpeg",
         version="1.0.0",
         canonical_version="1.0.0",
@@ -356,8 +378,8 @@ def test_constraints_variant_segment_differs_when_constraints_differ() -> None:
         ),
     )
     assert (
-        constraints_variant_segment(loose)
-        != constraints_variant_segment(tight)
+        _variant(loose)
+        != _variant(tight)
     )
 
 
@@ -366,7 +388,7 @@ def test_prepare_artifacts_constrained_path_uses_c_hash_segment(tmp_path: Path) 
     src.mkdir(parents=True)
     (src / "x.txt").write_bytes(b"x")
 
-    config = UploadConfig(
+    cmd = UploadCommand(
         component="ffmpeg",
         version="1.0.0",
         canonical_version="1.0.0",
@@ -377,25 +399,25 @@ def test_prepare_artifacts_constrained_path_uses_c_hash_segment(tmp_path: Path) 
                 name="windows_major", min=10, max=None)],
         ),
     )
-    expected_variant = constraints_variant_segment(config)
+    expected_variant = _variant(cmd)
     assert expected_variant.startswith("c-")
 
     storage_base = tmp_path / "storage"
-    staged = prepare_artifacts(src, config, storage_base)
+    staged = prepare_artifacts(src, cmd, storage_base)
     try:
         assert len(staged) == 1
         prefix = f"ffmpeg/1.0.0/linux-amd64/{expected_variant}/"
         assert staged[0].storage_path.startswith(prefix)
         assert staged[0].url == staged[0].storage_path
     finally:
-        _rollback(staged, storage_base, config)
+        _rollback(staged, storage_base, cmd)
 
 
 def test_parse_config_normalizes_canonical_version() -> None:
     raw = (
-        b'{"component":"ffmpeg","version":"1.08","target":{"os":"linux","arch":"amd64"}}'
+        b'{"command":"upload","component":"ffmpeg","version":"1.08","target":{"os":"linux","arch":"amd64"}}'
     )
-    parsed = parse_config(raw)
+    parsed = _parse_upload(raw)
     assert parsed.version == "1.08"
     assert parsed.canonical_version == "1.8.0"
 
@@ -407,33 +429,33 @@ def test_prepare_artifacts_uses_canonical_version_in_storage_path(
     src.mkdir(parents=True)
     (src / "pssuspend.exe").write_bytes(b"tool")
 
-    config = _upload_config(version="1.08")
-    assert config.canonical_version == "1.8.0"
+    cmd = _upload_config(version="1.08")
+    assert cmd.canonical_version == "1.8.0"
 
     storage_base = tmp_path / "storage"
-    staged = prepare_artifacts(src, config, storage_base)
+    staged = prepare_artifacts(src, cmd, storage_base)
     try:
         assert len(staged) == 1
         artifact = staged[0]
         expected_prefix = "ffmpeg/1.8.0/linux-amd64/base/"
         assert artifact.storage_path == f"{expected_prefix}pssuspend.exe.gz"
         assert artifact.url == artifact.storage_path
-        assert target_storage_relative_suffix(config) == [
+        assert _suffix(cmd) == [
             "ffmpeg",
             "1.8.0",
             "linux-amd64",
             "base",
         ]
     finally:
-        _rollback(staged, storage_base, config)
+        _rollback(staged, storage_base, cmd)
 
 
 def _wildcard_upload_config(
     *,
     os: str | None = None,
     arch: str | None = None,
-) -> UploadConfig:
-    return UploadConfig(
+) -> UploadCommand:
+    return UploadCommand(
         component="plugin",
         version="1.0.0",
         canonical_version="1.0.0",
@@ -442,7 +464,7 @@ def _wildcard_upload_config(
 
 
 def test_target_storage_relative_suffix_any_any() -> None:
-    assert target_storage_relative_suffix(_wildcard_upload_config()) == [
+    assert _suffix(_wildcard_upload_config()) == [
         "plugin",
         "1.0.0",
         "any-any",
@@ -451,9 +473,7 @@ def test_target_storage_relative_suffix_any_any() -> None:
 
 
 def test_target_storage_relative_suffix_linux_any() -> None:
-    assert target_storage_relative_suffix(
-        _wildcard_upload_config(os="linux"),
-    ) == [
+    assert _suffix(_wildcard_upload_config(os="linux")) == [
         "plugin",
         "1.0.0",
         "linux-any",
@@ -462,9 +482,7 @@ def test_target_storage_relative_suffix_linux_any() -> None:
 
 
 def test_target_storage_relative_suffix_any_amd64() -> None:
-    assert target_storage_relative_suffix(
-        _wildcard_upload_config(arch="amd64"),
-    ) == [
+    assert _suffix(_wildcard_upload_config(arch="amd64")) == [
         "plugin",
         "1.0.0",
         "any-amd64",
@@ -477,16 +495,16 @@ def test_prepare_artifacts_uses_any_any_storage_path(tmp_path: Path) -> None:
     src.mkdir(parents=True)
     (src / "plugin.jar").write_bytes(b"jar")
 
-    config = _wildcard_upload_config()
+    cmd = _wildcard_upload_config()
     storage_base = tmp_path / "storage"
-    staged = prepare_artifacts(src, config, storage_base)
+    staged = prepare_artifacts(src, cmd, storage_base)
     try:
         assert len(staged) == 1
         artifact = staged[0]
         assert artifact.storage_path == "plugin/1.0.0/any-any/base/plugin.jar.gz"
         assert artifact.url == artifact.storage_path
     finally:
-        _rollback(staged, storage_base, config)
+        _rollback(staged, storage_base, cmd)
 
 
 def test_prepare_artifacts_uses_mixed_any_storage_path(tmp_path: Path) -> None:
@@ -513,7 +531,7 @@ def test_commit_artifacts_orphan_cleanup_only_within_variant(tmp_path: Path) -> 
     storage_base = tmp_path / "storage"
     platform = storage_base / "ffmpeg" / "1.0.0" / "linux-amd64"
     base_dir = platform / "base"
-    other_cfg = UploadConfig(
+    other_cfg = UploadCommand(
         component="ffmpeg",
         version="1.0.0",
         canonical_version="1.0.0",
@@ -523,7 +541,7 @@ def test_commit_artifacts_orphan_cleanup_only_within_variant(tmp_path: Path) -> 
             constraints=[StrConstraintConfig(name="distro", value="other")],
         ),
     )
-    other_variant = constraints_variant_segment(other_cfg)
+    other_variant = _variant(other_cfg)
     other_dir = platform / other_variant
     base_dir.mkdir(parents=True)
     other_dir.mkdir(parents=True)
@@ -537,10 +555,10 @@ def test_commit_artifacts_orphan_cleanup_only_within_variant(tmp_path: Path) -> 
     (src / "bin").mkdir(parents=True)
     (src / "bin" / "new.txt").write_bytes(b"new")
 
-    config = _upload_config()
-    staged = prepare_artifacts(src, config, storage_base)
+    cmd = _upload_config()
+    staged = prepare_artifacts(src, cmd, storage_base)
     try:
-        rel_suffix = target_storage_relative_suffix(config)
+        rel_suffix = _suffix(cmd)
         commit_artifacts(
             staged,
             target_storage_dir(storage_base, rel_suffix),
@@ -556,8 +574,8 @@ def test_commit_artifacts_orphan_cleanup_only_within_variant(tmp_path: Path) -> 
 def test_commit_artifacts_removes_nested_orphan_and_empty_dirs(tmp_path: Path) -> None:
     """A shrink from A+B to A removes B and empties leftover nested dirs."""
     storage_base = tmp_path / "storage"
-    config = _upload_config()
-    target_dir = _variant_dir(storage_base, config)
+    cmd = _upload_config()
+    target_dir = _variant_dir(storage_base, cmd)
 
     src_ab = tmp_path / "input_ab"
     (src_ab / "bin").mkdir(parents=True)
@@ -565,7 +583,7 @@ def test_commit_artifacts_removes_nested_orphan_and_empty_dirs(tmp_path: Path) -
     (src_ab / "bin" / "a.txt").write_bytes(b"a")
     (src_ab / "lib" / "b.txt").write_bytes(b"b")
 
-    staged_ab = prepare_artifacts(src_ab, config, storage_base)
+    staged_ab = prepare_artifacts(src_ab, cmd, storage_base)
     commit_artifacts(staged_ab, target_dir, storage_base)
     assert (target_dir / "bin" / "a.txt.gz").exists()
     assert (target_dir / "lib" / "b.txt.gz").exists()
@@ -574,7 +592,7 @@ def test_commit_artifacts_removes_nested_orphan_and_empty_dirs(tmp_path: Path) -
     (src_a / "bin").mkdir(parents=True)
     (src_a / "bin" / "a.txt").write_bytes(b"a2")
 
-    staged_a = prepare_artifacts(src_a, config, storage_base)
+    staged_a = prepare_artifacts(src_a, cmd, storage_base)
     commit_artifacts(staged_a, target_dir, storage_base)
 
     assert (target_dir / "bin" / "a.txt.gz").exists()
@@ -584,8 +602,8 @@ def test_commit_artifacts_removes_nested_orphan_and_empty_dirs(tmp_path: Path) -
 
 def test_commit_artifacts_removes_abandoned_staging_files(tmp_path: Path) -> None:
     storage_base = tmp_path / "storage"
-    config = _upload_config()
-    target_dir = _variant_dir(storage_base, config)
+    cmd = _upload_config()
+    target_dir = _variant_dir(storage_base, cmd)
     target_dir.mkdir(parents=True)
     stale_staging = target_dir / "old.gz.staging.deadbeef"
     stale_staging.write_bytes(b"leftover")
@@ -594,7 +612,7 @@ def test_commit_artifacts_removes_abandoned_staging_files(tmp_path: Path) -> Non
     src.mkdir(parents=True)
     (src / "keep.txt").write_bytes(b"keep")
 
-    staged = prepare_artifacts(src, config, storage_base)
+    staged = prepare_artifacts(src, cmd, storage_base)
     commit_artifacts(staged, target_dir, storage_base)
 
     assert (target_dir / "keep.txt.gz").exists()
@@ -606,14 +624,14 @@ def test_rollback_artifacts_preserves_finals_and_prunes_empty_dirs(
     tmp_path: Path,
 ) -> None:
     storage_base = tmp_path / "storage"
-    config = _upload_config()
-    target_dir = _variant_dir(storage_base, config)
+    cmd = _upload_config()
+    target_dir = _variant_dir(storage_base, cmd)
 
     # Existing live upload.
     src_old = tmp_path / "old"
     src_old.mkdir(parents=True)
     (src_old / "live.txt").write_bytes(b"live")
-    staged_old = prepare_artifacts(src_old, config, storage_base)
+    staged_old = prepare_artifacts(src_old, cmd, storage_base)
     commit_artifacts(staged_old, target_dir, storage_base)
     live = target_dir / "live.txt.gz"
     assert live.exists()
@@ -622,11 +640,11 @@ def test_rollback_artifacts_preserves_finals_and_prunes_empty_dirs(
     src_new = tmp_path / "new"
     (src_new / "nested").mkdir(parents=True)
     (src_new / "nested" / "next.txt").write_bytes(b"next")
-    staged_new = prepare_artifacts(src_new, config, storage_base)
+    staged_new = prepare_artifacts(src_new, cmd, storage_base)
     staging_path = staged_new[0].staging_path
     assert staging_path.exists()
 
-    _rollback(staged_new, storage_base, config)
+    _rollback(staged_new, storage_base, cmd)
 
     assert live.exists()
     assert live.read_bytes()
@@ -636,16 +654,16 @@ def test_rollback_artifacts_preserves_finals_and_prunes_empty_dirs(
 
 def test_rollback_artifacts_clears_brand_new_variant_tree(tmp_path: Path) -> None:
     storage_base = tmp_path / "storage"
-    config = _upload_config(version="9.9.9")
-    target_dir = _variant_dir(storage_base, config)
+    cmd = _upload_config(version="9.9.9")
+    target_dir = _variant_dir(storage_base, cmd)
 
     src = tmp_path / "input"
     (src / "bin").mkdir(parents=True)
     (src / "bin" / "tool").write_bytes(b"tool")
-    staged = prepare_artifacts(src, config, storage_base)
+    staged = prepare_artifacts(src, cmd, storage_base)
     assert target_dir.exists()
 
-    _rollback(staged, storage_base, config)
+    _rollback(staged, storage_base, cmd)
 
     assert not target_dir.exists()
     assert not (storage_base / "ffmpeg" / "9.9.9").exists()
@@ -680,8 +698,8 @@ def test_prepare_artifacts_partial_failure_cleans_staging(
     (src / "bin" / "first.txt").write_bytes(b"first")
     (src / "bin" / "second.txt").write_bytes(b"second")
     storage_base = tmp_path / "storage"
-    config = _upload_config()
-    target_dir = _variant_dir(storage_base, config)
+    cmd = _upload_config()
+    target_dir = _variant_dir(storage_base, cmd)
 
     calls = {"n": 0}
     real_compress = getattr(storage_mod, "_compress_and_hash")
@@ -700,7 +718,7 @@ def test_prepare_artifacts_partial_failure_cleans_staging(
     monkeypatch.setattr(storage_mod, "_compress_and_hash", flaky_compress)
 
     with pytest.raises(StorageError, match="simulated compress failure"):
-        prepare_artifacts(src, config, storage_base)
+        prepare_artifacts(src, cmd, storage_base)
 
     assert not any(storage_base.rglob("*.staging.*"))
     # Brand-new tree should be fully pruned after the failed prepare.

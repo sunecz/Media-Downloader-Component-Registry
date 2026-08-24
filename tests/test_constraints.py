@@ -9,8 +9,8 @@ import pytest
 from admin.config import (
     StrConstraintConfig,
     TargetConfig,
-    UploadConfig,
-    parse_config,
+    UploadCommand,
+    parse_command,
 )
 from admin.errors import ValidationError
 from admin.storage import constraints_variant_segment
@@ -22,7 +22,13 @@ from cli.args import (
     parse_args,
     parse_constraint,
 )
-from cli.protocol import build_config
+from cli.protocol import build_upload_config
+
+
+def _parse_upload(raw: bytes) -> UploadCommand:
+    parsed = parse_command(raw)
+    assert isinstance(parsed, UploadCommand)
+    return parsed
 
 
 def test_parse_constraint_lower_bound() -> None:
@@ -105,7 +111,7 @@ def test_build_config_emits_range_and_string() -> None:
         ],
         dependency=[],
     )
-    cfg = build_config(args)
+    cfg = build_upload_config(args)
     assert cfg["target"]["constraints"] == [
         {"type": "range", "name": "windows_major", "min": 10, "max": None},
         {"type": "str", "name": "distro", "value": "alpine"},
@@ -114,11 +120,11 @@ def test_build_config_emits_range_and_string() -> None:
 
 def test_parse_config_accepts_string_constraint() -> None:
     raw = (
-        b'{"component":"x","version":"1.0.0",'
+        b'{"command":"upload","component":"x","version":"1.0.0",'
         b'"target":{"os":"linux","arch":"amd64",'
         b'"constraints":[{"type":"str","name":"distro","value":"ubuntu"}]}}'
     )
-    cfg = parse_config(raw)
+    cfg = _parse_upload(raw)
     assert len(cfg.target.constraints) == 1
     assert isinstance(cfg.target.constraints[0], StrConstraintConfig)
     assert cfg.target.constraints[0].value == "ubuntu"
@@ -126,28 +132,28 @@ def test_parse_config_accepts_string_constraint() -> None:
 
 def test_parse_config_rejects_value_with_min_max() -> None:
     raw = (
-        b'{"component":"x","version":"1.0.0",'
+        b'{"command":"upload","component":"x","version":"1.0.0",'
         b'"target":{"os":"linux","arch":"amd64",'
         b'"constraints":[{"type":"str","name":"distro","value":"x","min":1,"max":2}]}}'
     )
     with pytest.raises(ValidationError, match="Invalid config payload"):
-        parse_config(raw)
+        parse_command(raw)
 
 
 def test_parse_config_rejects_duplicate_kind() -> None:
     raw = (
-        b'{"component":"x","version":"1.0.0",'
+        b'{"command":"upload","component":"x","version":"1.0.0",'
         b'"target":{"os":"linux","arch":"amd64","constraints":['
         b'{"type":"str","name":"distro","value":"a"},'
         b'{"type":"str","name":"distro","value":"b"}'
         b"]}}"
     )
     with pytest.raises(ValidationError, match="Duplicate"):
-        parse_config(raw)
+        parse_command(raw)
 
 
 def test_constraints_variant_differs_for_string_values() -> None:
-    a = UploadConfig(
+    a = UploadCommand(
         component="ffmpeg",
         version="1.0.0",
         canonical_version="1.0.0",
@@ -157,7 +163,7 @@ def test_constraints_variant_differs_for_string_values() -> None:
             constraints=[StrConstraintConfig(name="distro", value="ubuntu")],
         ),
     )
-    b = UploadConfig(
+    b = UploadCommand(
         component="ffmpeg",
         version="1.0.0",
         canonical_version="1.0.0",
@@ -167,7 +173,9 @@ def test_constraints_variant_differs_for_string_values() -> None:
             constraints=[StrConstraintConfig(name="distro", value="alpine")],
         ),
     )
-    assert constraints_variant_segment(a) != constraints_variant_segment(b)
+    assert constraints_variant_segment(
+        a.target.constraints) != constraints_variant_segment(
+        b.target.constraints)
 
 
 def test_parse_args_omits_os_arch() -> None:
@@ -178,13 +186,13 @@ def test_parse_args_omits_os_arch() -> None:
     assert ns.target_arch is None
 
 
-def test_parse_args_null_os_arch() -> None:
+def test_parse_args_any_os_arch() -> None:
     ns = parse_args([
         "upload",
         "--component", "x",
         "--version", "1.0.0",
-        "--os", "null",
-        "--arch", "NULL",
+        "--os", "any",
+        "--arch", "ANY",
         "file.bin",
     ])
     assert ns.target_os is None
@@ -214,7 +222,7 @@ def test_parse_args_filename() -> None:
     assert ns.filename == "concrete-name.jar"
 
 
-def test_build_config_emits_null_os_arch() -> None:
+def test_build_config_emits_unrestricted_os_arch() -> None:
     args = argparse.Namespace(
         component="plugin",
         version="1.0.0",
@@ -225,23 +233,26 @@ def test_build_config_emits_null_os_arch() -> None:
         constraint=[],
         dependency=[],
     )
-    cfg = build_config(args)
+    cfg = build_upload_config(args)
     assert cfg["target"]["os"] is None
     assert cfg["target"]["arch"] is None
 
 
-def test_parse_config_accepts_null_os_arch() -> None:
+def test_parse_config_accepts_unrestricted_os_arch() -> None:
+    # Wire format uses JSON null; that is what CLI `--os any` / `--arch any`
+    # serialize to, and what the DB stores as SQL NULL.
     raw = (
-        b'{"component":"x","version":"1.0.0","target":{"os":null,"arch":null}}'
+        b'{"command":"upload","component":"x","version":"1.0.0",'
+        b'"target":{"os":null,"arch":null}}'
     )
-    cfg = parse_config(raw)
+    cfg = _parse_upload(raw)
     assert cfg.target.os is None
     assert cfg.target.arch is None
 
 
 def test_parse_config_omitted_os_arch() -> None:
-    raw = b'{"component":"x","version":"1.0.0","target":{}}'
-    cfg = parse_config(raw)
+    raw = b'{"command":"upload","component":"x","version":"1.0.0","target":{}}'
+    cfg = _parse_upload(raw)
     assert cfg.target.os is None
     assert cfg.target.arch is None
 

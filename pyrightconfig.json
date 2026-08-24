@@ -6,6 +6,7 @@
 		"core/src",
 		"admin/src",
 		"api/src",
+		"cli/src",
 		"tests"
 	],
 	"exclude": [
@@ -30,11 +31,15 @@
 			]
 		},
 		{
+			"root": "cli/src"
+		},
+		{
 			"root": "tests",
 			"extraPaths": [
 				"core/src",
 				"api/src",
-				"admin/src"
+				"admin/src",
+				"cli/src"
 			]
 		}
 	],

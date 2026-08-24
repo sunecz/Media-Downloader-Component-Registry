@@ -2,9 +2,11 @@
 Command orchestration for the Component Registry CLI.
 """
 
+import argparse
 import subprocess
 import sys
-from typing import BinaryIO, cast
+from collections.abc import Callable
+from typing import Any, BinaryIO, cast
 
 from cli import args, protocol
 
@@ -31,14 +33,17 @@ from cli import ssh_transport, tar_stream  # noqa: E402
 def main(argv: list[str] | None = None) -> None:
     """Parse arguments, build protocol stream, and send via SSH or local entrypoint."""
     parsed = args.parse_args(argv)
-    if parsed.command != "upload":
-        sys.exit("Unsupported command")
+    dispatch: dict[str, Callable[[argparse.Namespace], None]] = {
+        "upload": _run_upload,
+        "delete": _run_delete,
+        "list": _run_list,
+        "info": _run_info,
+    }
+    dispatch[parsed.command](parsed)
 
+
+def _open_admin_process(parsed: argparse.Namespace) -> subprocess.Popen[bytes]:
     set_quiet(parsed.quiet)
-
-    config = protocol.build_config(parsed)
-    header_and_config = protocol.frame_header_and_config(config)
-
     sys_stderr = subprocess.DEVNULL if is_quiet() else sys.stderr
 
     if parsed.local:
@@ -50,37 +55,76 @@ def main(argv: list[str] | None = None) -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
-        proc = subprocess.Popen(
+        return subprocess.Popen(
             [sys.executable, str(entry)],
             stdin=subprocess.PIPE,
             stdout=sys.stdout,
             stderr=sys_stderr,
         )
-    else:
-        try:
-            host, remote_path = ssh_transport.load_server_config(parsed.server)
-        except SystemExit as e:
-            print(str(e), file=sys.stderr)
-            sys.exit(1)
-
-        proc = ssh_transport.run_ssh(host, remote_path)
-
-    if (stdin := proc.stdin) is None:
-        sys.exit(1)
 
     try:
+        host, remote_path = ssh_transport.load_server_config(parsed.server)
+    except SystemExit as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+    return ssh_transport.run_ssh(host, remote_path)
+
+
+def _wait_process(proc: subprocess.Popen[bytes]) -> None:
+    code = proc.wait()
+    if code != 0:
+        sys.exit(code)
+
+
+def _send_framed(
+    parsed: argparse.Namespace,
+    config: dict[str, Any],
+    write_body: Callable[[BinaryIO], None] | None = None,
+) -> None:
+    header_and_config = protocol.frame_header_and_config(config)
+    proc = _open_admin_process(parsed)
+    if (stdin := proc.stdin) is None:
+        sys.exit(1)
+    try:
         stdin.write(header_and_config)
-        tar_stream.write_tar_stream(cast(BinaryIO, stdin), parsed.inputs)
+        if write_body is not None:
+            write_body(cast(BinaryIO, stdin))
     except (tar_stream.UnsafePathError, FileNotFoundError) as e:
         print(f"Error: {e}", file=sys.stderr)
         proc.kill()
         sys.exit(1)
     finally:
         stdin.close()
+    _wait_process(proc)
 
-    code = proc.wait()
-    if code != 0:
-        sys.exit(code)
+
+def _run_upload(parsed: argparse.Namespace) -> None:
+    def write_tar(stdin: BinaryIO) -> None:
+        tar_stream.write_tar_stream(stdin, parsed.inputs)
+
+    _send_framed(parsed, protocol.build_upload_config(parsed), write_tar)
+
+
+def _confirm_delete(parsed: argparse.Namespace) -> None:
+    if parsed.yes:
+        return
+    reply = input(f"Delete {parsed.entity} {parsed.spec_text}? [y/N] ")
+    if reply.strip().lower() not in {"y", "yes"}:
+        sys.exit(1)
+
+
+def _run_delete(parsed: argparse.Namespace) -> None:
+    _confirm_delete(parsed)
+    _send_framed(parsed, protocol.build_delete_config(parsed))
+
+
+def _run_list(parsed: argparse.Namespace) -> None:
+    _send_framed(parsed, protocol.build_list_config(parsed))
+
+
+def _run_info(parsed: argparse.Namespace) -> None:
+    _send_framed(parsed, protocol.build_info_config(parsed))
 
 
 if __name__ == "__main__":

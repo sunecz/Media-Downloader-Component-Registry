@@ -5,6 +5,7 @@ Argument parsing for the Component Registry CLI.
 import argparse
 from pathlib import Path
 from typing import Literal, NamedTuple
+from argparse import _SubParsersAction  # type: ignore[reportPrivateImportUsage] # noqa: E501
 
 
 class RangeConstraintArg(NamedTuple):
@@ -193,11 +194,88 @@ _DEPENDENCY_FORMS = (
 )
 
 
+type ConstraintArg = RangeConstraintArg | StrConstraintArg
+
+
+def _parse_numeric_id(value: str) -> int | None:
+    """Return an int id when `value` is an ASCII digit string, else None."""
+    if value.isascii() and value.isdigit():
+        return int(value)
+    return None
+
+
+def _infer_entity(value: str) -> str | None:
+    """
+    Infer entity kind from a spec's shape; None if ambiguous.
+
+    A bare numeric id could belong to any entity kind. A single `/` with no
+    other marker matches none of the defined shapes (component forbids `/`,
+    release needs `:`, target needs `@`, artifact needs 2+ `/`), so it too is
+    ambiguous. Both cases require the entity to be given explicitly.
+    """
+    if _parse_numeric_id(value) is not None:
+        return None
+    if "@" in value:
+        return "target"
+    if ":" in value:
+        return "release"
+    slashes = value.count("/")
+    if slashes >= 2:
+        return "artifact"
+    if slashes == 1:
+        return None
+    return "component"
+
+
+def _parse_constraint_chunks(
+    chunks: list[str],
+    *,
+    value: str,
+    label: str,
+) -> list[ConstraintArg]:
+    constraints: list[ConstraintArg] = []
+    for chunk in chunks:
+        try:
+            constraints.append(parse_constraint(chunk))
+        except argparse.ArgumentTypeError as exc:
+            raise argparse.ArgumentTypeError(
+                f"invalid {label} constraint {chunk!r} in {value!r}: {exc}"
+            ) from exc
+    return constraints
+
+
 def parse_optional_platform(value: str) -> str | None:
-    """Parse an optional OS/arch flag; the token `null` means any platform."""
-    if value.lower() == "null":
+    """Parse an optional OS/arch flag; the token `any` means no restriction."""
+    return _optional_platform_slot(value, "any")
+
+
+def _optional_platform_slot(value: str, none_token: str) -> str | None:
+    if not value or value.lower() == none_token.lower():
         return None
     return value
+
+
+def _split_platform_pair(
+    scope: str,
+    none_token: str,
+) -> tuple[str | None, str | None]:
+    """
+    Split `<os>[/<arch>]` or `/<arch>` into optional sides.
+
+    An empty slot or `none_token` (case-insensitive) means no restriction.
+    """
+    platform_parts = scope.split("/")
+    if len(platform_parts) == 1:
+        return _optional_platform_slot(platform_parts[0].strip(), none_token), None
+    if len(platform_parts) != 2:
+        raise argparse.ArgumentTypeError(
+            f"platform scope must be <os>[/<arch>], got {scope!r}"
+        )
+    os_s, arch_s = (part.strip() for part in platform_parts)
+    return (
+        _optional_platform_slot(os_s, none_token),
+        _optional_platform_slot(arch_s, none_token),
+    )
 
 
 def _parse_dependency_scope(value: str) -> tuple[str | None, str | None, str]:
@@ -220,25 +298,143 @@ def _parse_dependency_scope(value: str) -> tuple[str | None, str | None, str]:
             f"dependency component is empty in {value!r}"
         )
 
-    platform_parts = scope.split("/")
-    if len(platform_parts) == 1:
-        os_s = platform_parts[0].strip()
-        return (
-            parse_optional_platform(os_s) if os_s else None,
-            None,
-            remainder,
-        )
-    if len(platform_parts) != 2:
+    try:
+        os, arch = _split_platform_pair(scope, "any")
+    except argparse.ArgumentTypeError:
         raise argparse.ArgumentTypeError(
             f"dependency scope must be <os>[/<arch>]@ in {value!r}"
+        ) from None
+    return os, arch, remainder
+
+
+class EntityIdSpec(NamedTuple):
+    """Direct numeric id lookup."""
+    id: int
+
+
+class EntityKeySpec(NamedTuple):
+    """Natural-key lookup through the component/release/target hierarchy."""
+    component: str
+    version: str | None
+    platform: tuple[str | None, str | None] | None = None
+    constraints: tuple[ConstraintArg, ...] = ()
+
+
+class StoragePathSpec(NamedTuple):
+    """Artifact lookup by storage path."""
+    path: str
+
+
+type EntitySpecArg = EntityIdSpec | EntityKeySpec
+type ArtifactSpecArg = EntityIdSpec | StoragePathSpec
+
+_ENTITY_SPEC = "COMPONENT[:VERSION[@OS[/ARCH]][#CONSTRAINT]...]"
+_HIERARCHY_ENTITIES = ("component", "release", "target")
+
+
+def parse_entity_spec(value: str) -> EntitySpecArg:
+    """
+    Parse a hierarchy spec: a numeric id, or
+    `COMPONENT[:VERSION[@OS[/ARCH]][#CONSTRAINT]...]`.
+
+    All-digit ASCII strings are ids (e.g. `"007"` → id 7). Leading/trailing
+    spaces prevent id short-circuit so `" 42"` is not treated as an id.
+    """
+    numeric_id = _parse_numeric_id(value)
+    if numeric_id is not None:
+        return EntityIdSpec(numeric_id)
+
+    chunks = _split_unquoted(value, "#")
+    head = chunks[0]
+    constraints = _parse_constraint_chunks(
+        chunks[1:], value=value, label="entity"
+    )
+
+    at_parts = _split_unquoted(head, "@")
+    if len(at_parts) > 2:
+        raise argparse.ArgumentTypeError(
+            f"entity spec must contain at most one '@' in {value!r}"
         )
 
-    os_s, arch_s = (part.strip() for part in platform_parts)
-    return (
-        parse_optional_platform(os_s) if os_s else None,
-        parse_optional_platform(arch_s) if arch_s else None,
-        remainder,
+    name_version = at_parts[0]
+    platform: tuple[str | None, str | None] | None = None
+    if len(at_parts) == 2:
+        scope = at_parts[1]
+        if not scope:
+            raise argparse.ArgumentTypeError(
+                f"entity spec platform scope is empty in {value!r}"
+            )
+        try:
+            platform = _split_platform_pair(scope, "any")
+        except argparse.ArgumentTypeError as exc:
+            raise argparse.ArgumentTypeError(
+                f"invalid entity spec platform scope in {value!r}: {exc}"
+            ) from exc
+
+    colon_parts = _split_unquoted(name_version, ":")
+    if not colon_parts or not colon_parts[0].strip():
+        raise argparse.ArgumentTypeError(
+            f"entity spec component is empty in {value!r}"
+        )
+    component = colon_parts[0].strip()
+    version: str | None = None
+    if len(colon_parts) > 1:
+        version = ":".join(colon_parts[1:]).strip()
+        if not version:
+            raise argparse.ArgumentTypeError(
+                f"entity spec version is empty in {value!r}"
+            )
+
+    return EntityKeySpec(
+        component, version, platform, tuple(constraints)
     )
+
+
+def parse_artifact_spec(value: str) -> ArtifactSpecArg:
+    """Parse an artifact spec: a numeric id or a storage path."""
+    numeric_id = _parse_numeric_id(value)
+    if numeric_id is not None:
+        return EntityIdSpec(numeric_id)
+    if not value.strip():
+        raise argparse.ArgumentTypeError("artifact spec is empty")
+    return StoragePathSpec(value)
+
+
+def _validate_spec_for_entity(
+    parser: argparse.ArgumentParser,
+    entity: str,
+    spec: EntitySpecArg | ArtifactSpecArg,
+) -> None:
+    if isinstance(spec, EntityIdSpec):
+        return
+    if isinstance(spec, StoragePathSpec):
+        if entity != "artifact":
+            parser.error("storage path spec is only valid for artifact")
+        return
+    if entity == "artifact":
+        parser.error("artifact spec must be an id or a storage path")
+    if entity == "component":
+        if spec.version is not None or spec.platform is not None or spec.constraints:
+            parser.error(
+                "component spec must be a name or id "
+                "(no :version, @platform, or #constraint)"
+            )
+        return
+    if entity == "release":
+        if spec.version is None:
+            parser.error("release spec must be component:version or an id")
+        if spec.platform is not None or spec.constraints:
+            parser.error(
+                "release spec must be component:version or an id "
+                "(no @platform or #constraint)"
+            )
+        return
+    if entity == "target":
+        if spec.version is None or spec.platform is None:
+            parser.error(
+                "target spec must be component:version@os[/arch] "
+                "(optional #constraint) or an id"
+            )
 
 
 def _parse_stability_flag(token: str, value: str) -> bool | None:
@@ -264,15 +460,9 @@ def parse_dependency(value: str) -> DependencyArg:
     dependency_chunk = chunks[0]
     os, arch, dependency_spec = _parse_dependency_scope(dependency_chunk)
 
-    constraints: list[RangeConstraintArg | StrConstraintArg] = []
-    for chunk in chunks[1:]:
-        try:
-            constraints.append(parse_constraint(chunk))
-        except argparse.ArgumentTypeError as exc:
-            raise argparse.ArgumentTypeError(
-                f"invalid dependency constraint {chunk!r} in {value!r}: {exc}"
-            ) from exc
-
+    constraints = _parse_constraint_chunks(
+        chunks[1:], value=value, label="dependency"
+    )
     parts = _split_unquoted(dependency_spec, ":")
     if not parts or not parts[0].strip():
         raise argparse.ArgumentTypeError(
@@ -349,11 +539,96 @@ def parse_dependency(value: str) -> DependencyArg:
     )
 
 
+def _add_transport_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--server",
+        default=None,
+        metavar="<server-name>",
+        help="Server alias from config (ignored with --local)",
+    )
+    parser.add_argument(
+        "--local",
+        action="store_true",
+        help="Run the admin entrypoint on this machine (no SSH)",
+    )
+    parser.add_argument(
+        "--remote-path",
+        default=None,
+        type=Path,
+        metavar="<path>",
+        help="Filesystem path to admin entrypoint.py (required with --local)",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress progress output (CLI sending lines and admin stderr)",
+    )
+
+
+def _add_lookup_parser(
+    subparsers: _SubParsersAction[argparse.ArgumentParser],
+    name: str,
+    *,
+    help: str,
+    entities: tuple[str, ...],
+    spec_help: str,
+    with_json: bool = False,
+    with_yes: bool = False,
+    with_force: bool = False,
+    with_all: bool = False,
+) -> argparse.ArgumentParser:
+    parser = subparsers.add_parser(name, help=help)
+    parser.set_defaults(_valid_entities=entities)
+    parser.add_argument(
+        "tokens",
+        nargs="+",
+        metavar="<entity> <spec> | <spec>",
+        help=spec_help,
+    )
+    if with_yes:
+        parser.add_argument(
+            "-y",
+            "--yes",
+            action="store_true",
+            help="Skip the interactive confirmation prompt",
+        )
+    if with_force:
+        parser.add_argument(
+            "--force",
+            action="store_true",
+            help=(
+                "Allow deleting a component that other targets still "
+                "depend on"
+            ),
+        )
+    if with_all:
+        parser.add_argument(
+            "--all",
+            action="store_true",
+            help=(
+                "List every entity of the given kind "
+                "(only `component` is currently supported)"
+            ),
+        )
+    if with_json:
+        parser.add_argument(
+            "--json",
+            action="store_true",
+            help="Print machine-readable JSON instead of text",
+        )
+    _add_transport_flags(parser)
+    return parser
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse command-line arguments for `cr upload`."""
+    """Parse command-line arguments for the Component Registry CLI."""
     parser = argparse.ArgumentParser(
         prog="cr",
-        description="Component Registry CLI - upload components via SSH or local admin entrypoint.",
+        description=(
+            "Component Registry CLI - upload, delete, list, and inspect "
+            "components via SSH or a local admin entrypoint."
+        ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -380,7 +655,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="target_os",
         type=parse_optional_platform,
         help=(
-            "Target OS. Omit or pass null for a platform-agnostic target."
+            "Target OS. Omit or pass any for a platform-agnostic target."
         ),
     )
     upload.add_argument(
@@ -390,7 +665,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="target_arch",
         type=parse_optional_platform,
         help=(
-            "Target architecture. Omit or pass null for a platform-agnostic target."
+            "Target architecture. Omit or pass any for a platform-agnostic "
+            "target."
         ),
     )
     upload.add_argument(
@@ -437,30 +713,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "storage (single-file uploads only)"
         ),
     )
-    upload.add_argument(
-        "--server",
-        default=None,
-        metavar="<server-name>",
-        help="Server alias from config (ignored with --local)",
-    )
-    upload.add_argument(
-        "--local",
-        action="store_true",
-        help="Run the admin entrypoint on this machine (no SSH)",
-    )
-    upload.add_argument(
-        "--remote-path",
-        default=None,
-        type=Path,
-        metavar="<path>",
-        help="Filesystem path to admin entrypoint.py (required with --local)",
-    )
-    upload.add_argument(
-        "-q",
-        "--quiet",
-        action="store_true",
-        help="Suppress progress output (CLI sending lines and admin stderr)",
-    )
+    _add_transport_flags(upload)
     upload.add_argument(
         "inputs",
         nargs="+",
@@ -469,7 +722,112 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Files, directories, or tar archives to upload",
     )
 
+    _add_lookup_parser(
+        subparsers,
+        "delete",
+        help="Delete a component, release, or target from the registry",
+        entities=_HIERARCHY_ENTITIES,
+        spec_help=(
+            f"<entity> <spec>, or just <spec> when its shape (id aside) "
+            f"unambiguously implies the entity kind. spec is a numeric id "
+            f"or {_ENTITY_SPEC}"
+        ),
+        with_yes=True,
+        with_force=True,
+    )
+    _add_lookup_parser(
+        subparsers,
+        "list",
+        help=(
+            "List all components, or child rows of a component, "
+            "release, or target"
+        ),
+        entities=_HIERARCHY_ENTITIES,
+        spec_help=(
+            f"<entity> <spec>, or just <spec> when its shape (id aside) "
+            f"unambiguously implies the entity kind. spec is a numeric id "
+            f"or {_ENTITY_SPEC}. Use --all component to list every component"
+        ),
+        with_json=True,
+        with_all=True,
+    )
+    _add_lookup_parser(
+        subparsers,
+        "info",
+        help="Show details for a component, release, target, or artifact",
+        entities=(*_HIERARCHY_ENTITIES, "artifact"),
+        spec_help=(
+            f"<entity> <spec>, or just <spec> when its shape (id aside) "
+            f"unambiguously implies the entity kind. spec is a numeric id, "
+            f"artifact storage path, or {_ENTITY_SPEC}"
+        ),
+        with_json=True,
+    )
+
     ns = parser.parse_args(argv)
+    if ns.command in {"delete", "list", "info"}:
+        tokens: list[str] = ns.tokens
+        valid_entities: tuple[str, ...] = ns._valid_entities
+
+        if ns.command == "list" and ns.all:
+            if len(tokens) != 1:
+                parser.error(
+                    "--all takes exactly one entity, "
+                    "e.g. `list --all component`"
+                )
+            entity = tokens[0]
+            if entity not in valid_entities:
+                parser.error(
+                    f"invalid entity choice: {entity!r} "
+                    f"(choose from {', '.join(valid_entities)})"
+                )
+            if entity != "component":
+                parser.error("--all is only supported for entity 'component'")
+            ns.entity = entity
+            ns.spec = None
+            ns.spec_text = None
+        else:
+            if len(tokens) > 2:
+                parser.error(f"{ns.command}: too many arguments")
+            if len(tokens) == 1:
+                entity = _infer_entity(tokens[0])
+                if entity is None:
+                    parser.error(
+                        f"cannot infer entity kind for {tokens[0]!r}; "
+                        f"specify it explicitly, e.g. "
+                        f"`{ns.command} component {tokens[0]}`"
+                    )
+                if entity not in valid_entities:
+                    parser.error(
+                        f"{ns.command} does not support entity {entity!r} "
+                        f"(inferred from {tokens[0]!r}); "
+                        f"valid: {', '.join(valid_entities)}"
+                    )
+                raw_spec = tokens[0]
+            else:
+                entity, raw_spec = tokens
+                if entity not in valid_entities:
+                    parser.error(
+                        f"invalid entity choice: {entity!r} "
+                        f"(choose from {', '.join(valid_entities)})"
+                    )
+
+            ns.entity = entity
+            if (
+                ns.command == "delete"
+                and ns.force
+                and entity != "component"
+            ):
+                parser.error("--force is only valid when deleting a component")
+            ns.spec_text = raw_spec
+            try:
+                if ns.command == "info" and entity == "artifact":
+                    ns.spec = parse_artifact_spec(raw_spec)
+                else:
+                    ns.spec = parse_entity_spec(raw_spec)
+            except argparse.ArgumentTypeError as exc:
+                parser.error(str(exc))
+            _validate_spec_for_entity(parser, entity, ns.spec)
     if ns.local:
         if ns.remote_path is None:
             parser.error("--remote-path is required when using --local")

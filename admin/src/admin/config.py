@@ -1,4 +1,5 @@
 import msgspec
+from typing import Literal
 
 from admin.errors import ValidationError
 from admin.validate import (
@@ -63,7 +64,7 @@ class TargetConfig(msgspec.Struct, frozen=True):
     constraints: list[ConstraintConfig] = []
 
 
-class _RawUploadConfig(msgspec.Struct, frozen=True):
+class _RawUploadCommand(msgspec.Struct, frozen=True, tag="upload", tag_field="command"):
     component: str
     version: str
     target: TargetConfig
@@ -72,7 +73,7 @@ class _RawUploadConfig(msgspec.Struct, frozen=True):
     dependencies: list[DependencyConfig] = []
 
 
-class UploadConfig(msgspec.Struct, frozen=True):
+class UploadCommand(msgspec.Struct, frozen=True, tag="upload", tag_field="command"):
     component: str
     version: str
     canonical_version: str
@@ -80,6 +81,45 @@ class UploadConfig(msgspec.Struct, frozen=True):
     base_install_path: str = ""
     filename: str = ""
     dependencies: list[DependencyConfig] = []
+
+
+class DeleteCommand(msgspec.Struct, frozen=True, tag="delete", tag_field="command"):
+    entity: Literal["component", "release", "target"]
+    id: int | None = None
+    component: str | None = None
+    version: str | None = None
+    os: str | None = None
+    arch: str | None = None
+    constraints: list[ConstraintConfig] = []
+    force: bool = False
+
+
+class ListCommand(msgspec.Struct, frozen=True, tag="list", tag_field="command"):
+    entity: Literal["component", "release", "target"]
+    id: int | None = None
+    component: str | None = None
+    version: str | None = None
+    os: str | None = None
+    arch: str | None = None
+    constraints: list[ConstraintConfig] = []
+    json: bool = False
+
+
+class InfoCommand(msgspec.Struct, frozen=True, tag="info", tag_field="command"):
+    entity: Literal["component", "release", "target", "artifact"]
+    id: int | None = None
+    component: str | None = None
+    version: str | None = None
+    os: str | None = None
+    arch: str | None = None
+    constraints: list[ConstraintConfig] = []
+    storage_path: str | None = None
+    json: bool = False
+
+
+type QueryCommand = DeleteCommand | ListCommand | InfoCommand
+type Command = UploadCommand | DeleteCommand | ListCommand | InfoCommand
+type _WireCommand = _RawUploadCommand | DeleteCommand | ListCommand | InfoCommand
 
 
 def _validate_constraints(
@@ -180,22 +220,126 @@ def _validate_dependencies(
     return validated
 
 
-def parse_config(raw_bytes: bytes) -> UploadConfig:
+def _validate_command(cmd: QueryCommand) -> Command:
+    """Check that `cmd` carries exactly the identifying fields for `cmd.entity`."""
+    has_id = cmd.id is not None
+    has_component = cmd.component is not None
+    has_version = cmd.version is not None
+    has_storage = getattr(cmd, "storage_path", None) is not None
+    has_constraints = bool(cmd.constraints)
+    has_os = cmd.os is not None
+    has_arch = cmd.arch is not None
+
+    if isinstance(cmd, DeleteCommand) and cmd.force and cmd.entity != "component":
+        raise ValidationError("--force is only valid when deleting a component")
+
+    if has_version:
+        assert cmd.version is not None
+        validate_version(cmd.version)
+
+    if has_constraints:
+        _validate_constraints(cmd.constraints, "constraints")
+
+    if has_id:
+        extras = [
+            name
+            for name, present in (
+                ("component", has_component),
+                ("version", has_version),
+                ("os", has_os),
+                ("arch", has_arch),
+                ("storage_path", has_storage),
+                ("constraints", has_constraints),
+            )
+            if present
+        ]
+        if extras:
+            raise ValidationError(
+                f"id lookup cannot be combined with {", ".join(extras)}"
+            )
+        return cmd
+
+    match cmd.entity:
+        case "component":
+            if not has_component:
+                if (
+                    isinstance(cmd, ListCommand)
+                    and not has_version
+                    and not has_storage
+                    and not has_constraints
+                    and not has_os
+                    and not has_arch
+                ):
+                    return cmd
+                raise ValidationError(
+                    "component lookup requires a component name or id"
+                )
+            if has_version or has_storage or has_constraints or has_os or has_arch:
+                raise ValidationError(
+                    "component lookup accepts only a component name or id"
+                )
+        case "release":
+            if not has_component or not has_version:
+                raise ValidationError(
+                    "release lookup requires component and version, or id"
+                )
+            if has_storage or has_constraints or has_os or has_arch:
+                raise ValidationError(
+                    "release lookup does not accept platform, constraints, "
+                    "or storage_path"
+                )
+        case "target":
+            if not has_component or not has_version:
+                raise ValidationError(
+                    "target lookup requires component and version, or id"
+                )
+            if has_storage:
+                raise ValidationError(
+                    "target lookup does not accept storage_path"
+                )
+        case "artifact":
+            if not has_storage:
+                raise ValidationError(
+                    "artifact lookup requires a storage_path or id"
+                )
+            if (
+                has_component
+                or has_version
+                or has_constraints
+                or has_os
+                or has_arch
+            ):
+                raise ValidationError(
+                    "artifact lookup accepts only a storage_path or id"
+                )
+
+    return cmd
+
+
+def _validate_upload_command(raw: _RawUploadCommand) -> UploadCommand:
+    _validate_constraints(raw.target.constraints)
+    dependencies = _validate_dependencies(raw.dependencies)
+    canonical_version = format_version(validate_version(raw.version))
+    return UploadCommand(
+        component=raw.component,
+        version=raw.version,
+        canonical_version=canonical_version,
+        target=raw.target,
+        base_install_path=raw.base_install_path,
+        filename=raw.filename,
+        dependencies=dependencies,
+    )
+
+
+def parse_command(raw_bytes: bytes) -> Command:
     try:
-        raw = msgspec.json.decode(raw_bytes, type=_RawUploadConfig)
-        _validate_constraints(raw.target.constraints)
-        dependencies = _validate_dependencies(raw.dependencies)
-        canonical_version = format_version(validate_version(raw.version))
-        return UploadConfig(
-            component=raw.component,
-            version=raw.version,
-            canonical_version=canonical_version,
-            target=raw.target,
-            base_install_path=raw.base_install_path,
-            filename=raw.filename,
-            dependencies=dependencies,
-        )
+        raw = msgspec.json.decode(raw_bytes, type=_WireCommand)
     except msgspec.ValidationError as exc:
         raise ValidationError("Invalid config payload") from exc
     except msgspec.DecodeError as exc:
         raise ValidationError("Malformed JSON in config payload") from exc
+
+    if isinstance(raw, _RawUploadCommand):
+        return _validate_upload_command(raw)
+
+    return _validate_command(raw)
