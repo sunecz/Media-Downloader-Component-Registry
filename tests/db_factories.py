@@ -10,6 +10,8 @@ from sqlalchemy.sql.expression import ClauseElement
 
 from core.models import (
     Artifact,
+    Channel,
+    ChannelRelease,
     Component,
     Release,
     Target,
@@ -187,6 +189,29 @@ def add_dependency_str_constraint(
     session.add(constraint)
     session.flush()
     return constraint
+
+
+def make_channel(session: Session, name: str) -> Channel:
+    channel = Channel(name=name)
+    session.add(channel)
+    session.flush()
+    return channel
+
+
+def make_channel_release(
+    session: Session,
+    channel: Channel,
+    component: Component,
+    release: Release,
+) -> ChannelRelease:
+    channel_release = ChannelRelease(
+        channel_id=channel.id,
+        component_id=component.id,
+        release_id=release.id,
+    )
+    session.add(channel_release)
+    session.flush()
+    return channel_release
 
 
 def make_artifact(

@@ -52,6 +52,21 @@ def validate_component_name(name: str) -> None:
         )
 
 
+def validate_channel_name(name: str) -> None:
+    """
+    Ensure `name` is a safe, lowercase channel identifier.
+
+    Same shape as a component name: non-empty, matching `[a-z0-9._-]`.
+    Raises `ValidationError` otherwise.
+    """
+    if not name:
+        raise ValidationError("Channel name must not be empty")
+    if not _COMPONENT_NAME_RE.fullmatch(name):
+        raise ValidationError(
+            f"Invalid channel name {name!r}: must match [a-z0-9][a-z0-9._-]*"
+        )
+
+
 def validate_version(version_str: str) -> VersionInfo:
     """
     Parse `version_str` and return the `VersionInfo`.

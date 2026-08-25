@@ -27,7 +27,17 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
+from admin.channel import (
+    ChannelInfoResult,
+    ChannelListResult,
+    delete_channel,
+    info_channel,
+    list_channels,
+    set_channel,
+    unset_channel,
+)
 from admin.config import (
+    ChannelCommand,
     DeleteCommand,
     InfoCommand,
     ListCommand,
@@ -37,7 +47,14 @@ from admin.config import (
 from admin.delete import delete, remove_storage
 from admin.errors import AdminError
 from admin.ingest import create_engine_from_env, ingest
-from admin.output import render_delete_text, render_json, render_text
+from admin.output import (
+    render_channel_confirmation,
+    render_channel_delete_text,
+    render_channel_text,
+    render_delete_text,
+    render_json,
+    render_text,
+)
 from admin.protocol import read_protocol
 from admin.query import InfoResult, ListResult, run_info, run_list
 from admin.storage import (
@@ -93,6 +110,8 @@ def _run() -> int:
             return _run_list(cmd)
         case InfoCommand():
             return _run_info(cmd)
+        case ChannelCommand():
+            return _run_channel(cmd)
 
 
 def _storage_base() -> Path:
@@ -191,3 +210,31 @@ def _run_info(cmd: InfoCommand) -> int:
     with Session(engine) as session, session.begin():
         result = run_info(session, cmd)
     return _render_query_result(result, cmd.json)
+
+
+def _render_channel_result(
+    result: ChannelListResult | ChannelInfoResult, as_json: bool
+) -> int:
+    rendered = render_json(result) if as_json else render_channel_text(result)
+    if rendered:
+        print(rendered)
+    return 0
+
+
+def _run_channel(cmd: ChannelCommand) -> int:
+    engine = create_engine_from_env()
+    with Session(engine) as session, session.begin():
+        match cmd.action:
+            case "set":
+                print(render_channel_confirmation("set", set_channel(session, cmd)))
+                return 0
+            case "unset":
+                print(render_channel_confirmation("unset", unset_channel(session, cmd)))
+                return 0
+            case "list":
+                return _render_channel_result(list_channels(session, cmd), cmd.json)
+            case "info":
+                return _render_channel_result(info_channel(session, cmd), cmd.json)
+            case "delete":
+                print(render_channel_delete_text(delete_channel(session, cmd)))
+                return 0

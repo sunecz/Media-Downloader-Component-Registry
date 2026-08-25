@@ -162,6 +162,34 @@ def build_info_config(args: argparse.Namespace) -> dict[str, Any]:
     return _query_config("info", args, include_json=True)
 
 
+def build_channel_config(args: argparse.Namespace) -> dict[str, Any]:
+    """Build the JSON configuration object for `cr channel <action>`."""
+    config: dict[str, Any] = {
+        "command": "channel",
+        "action": args.channel_action,
+    }
+    match args.channel_action:
+        case "set":
+            config["channel"] = args.channel
+            config["component"] = args.target.component
+            config["version"] = args.target.version
+        case "unset":
+            config["channel"] = args.channel
+            config["component"] = args.component
+        case "list":
+            config["component"] = args.component
+            config["json"] = args.json
+        case "info":
+            config["channel"] = args.channel
+            config["component"] = args.component
+            config["json"] = args.json
+        case "delete":
+            config["channel"] = args.channel
+        case _:
+            raise ValueError(f"unexpected channel action: {args.channel_action!r}")
+    return config
+
+
 def frame_header_and_config(config: dict[str, Any]) -> bytes:
     """Return the protocol header (8-byte length) plus JSON config bytes."""
     config_bytes = json.dumps(config).encode("utf-8")

@@ -1,7 +1,16 @@
 import json
 from dataclasses import asdict
-from typing import Any
+from typing import Any, Literal
 
+from admin.channel import (
+    ChannelDeleteSummary,
+    ChannelInfo,
+    ChannelInfoResult,
+    ChannelListItem,
+    ChannelListResult,
+    ComponentChannelInfo,
+    ComponentChannelListItem,
+)
 from admin.delete import DeleteSummary
 from admin.format import format_constraint_fields
 from admin.query import (
@@ -102,13 +111,67 @@ def render_text(result: ListResult | InfoResult) -> str:
             )
 
 
-def _json_ready(result: ListResult | InfoResult) -> Any:
+def render_channel_text(result: ChannelListResult | ChannelInfoResult) -> str:
+    match result:
+        case list() as items:
+            match result:
+                case []:
+                    return ""
+                case list([ChannelListItem(), *_]) as items:
+                    return "\n".join(f"{item.id}  {item.name}" for item in items)
+                case list([ComponentChannelListItem(), *_]) as items:
+                    return "\n".join(
+                        f"{item.channel}  {item.version}" for item in items
+                    )
+                case _:
+                    raise ValueError(f"unexpected list type: {type(result)!r}")
+        case ChannelInfo():
+            return (
+                f"id: {result.id}\n"
+                f"name: {result.name}\n"
+                f"component_count: {result.component_count}"
+            )
+        case ComponentChannelInfo():
+            return (
+                f"channel: {result.channel}\n"
+                f"component: {result.component}\n"
+                f"version: {result.version}\n"
+                f"release_id: {result.release_id}"
+            )
+
+
+def render_channel_confirmation(
+    action: Literal["set", "unset"],
+    info: ComponentChannelInfo,
+) -> str:
+    if action == "set":
+        return f"{info.component} channel {info.channel!r} -> {info.version}"
+    return f"{info.component} channel {info.channel!r} unset (was {info.version})"
+
+
+def render_channel_delete_text(summary: ChannelDeleteSummary) -> str:
+    return f"deleted channel {summary.name!r} (pointers={summary.pointers})"
+
+
+def _json_ready(
+    result: ListResult
+    | InfoResult
+    | ChannelListResult
+    | ChannelInfoResult
+    | ChannelDeleteSummary,
+) -> Any:
     if isinstance(result, list):
         return [asdict(item) for item in result]
     return asdict(result)
 
 
-def render_json(result: ListResult | InfoResult) -> str:
+def render_json(
+    result: ListResult
+    | InfoResult
+    | ChannelListResult
+    | ChannelInfoResult
+    | ChannelDeleteSummary,
+) -> str:
     return json.dumps(_json_ready(result), indent=2)
 
 

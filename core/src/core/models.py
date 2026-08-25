@@ -3,6 +3,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     Text,
@@ -93,6 +94,11 @@ class Release(BaseModel):
 
     __table_args__ = (
         UniqueConstraint("component_id", "original"),
+        # Redundant with the `id` PK on its own, but required so
+        # ChannelRelease's composite FK can reference (component_id, id):
+        # Postgres requires the referenced columns to be backed by a
+        # unique constraint.
+        UniqueConstraint("component_id", "id"),
         Index(
             "ix_release_semver",
             "component_id",
@@ -408,4 +414,54 @@ class Artifact(BaseModel):
     __table_args__ = (
         UniqueConstraint("target_id", "storage_path"),
         Index("ix_artifact_target", "target_id"),
+    )
+
+
+class Channel(BaseModel):
+    """A globally-named release channel (e.g. stable, beta, dev)."""
+    __tablename__ = "channel"
+
+    id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+    )
+    name: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+    )
+
+    __table_args__ = (
+        UniqueConstraint("name"),
+    )
+
+
+class ChannelRelease(BaseModel):
+    """One channel's pointer to a specific release, scoped per component."""
+    __tablename__ = "channel_release"
+
+    channel_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("channel.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    component_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+    )
+    release_id: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["component_id", "release_id"],
+            ["release.component_id", "release.id"],
+            ondelete="CASCADE",
+        ),
+        Index(
+            "ix_channel_release_component_release",
+            "component_id",
+            "release_id",
+        ),
     )

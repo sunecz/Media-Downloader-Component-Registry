@@ -38,6 +38,7 @@ def main(argv: list[str] | None = None) -> None:
         "delete": _run_delete,
         "list": _run_list,
         "info": _run_info,
+        "channel": _run_channel,
     }
     dispatch[parsed.command](parsed)
 
@@ -125,6 +126,22 @@ def _run_list(parsed: argparse.Namespace) -> None:
 
 def _run_info(parsed: argparse.Namespace) -> None:
     _send_framed(parsed, protocol.build_info_config(parsed))
+
+
+def _confirm_channel_delete(parsed: argparse.Namespace) -> None:
+    if parsed.yes:
+        return
+    reply = input(
+        f"Delete channel {parsed.channel!r} and all its pointers? [y/N] "
+    )
+    if reply.strip().lower() not in {"y", "yes"}:
+        sys.exit(1)
+
+
+def _run_channel(parsed: argparse.Namespace) -> None:
+    if parsed.channel_action == "delete":
+        _confirm_channel_delete(parsed)
+    _send_framed(parsed, protocol.build_channel_config(parsed))
 
 
 if __name__ == "__main__":

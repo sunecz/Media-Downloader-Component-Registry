@@ -73,10 +73,25 @@ cr delete [-y] <entity> <spec> | <spec>
 cr list [--json] --all component
 cr list [--json] <entity> <spec> | <spec>
 cr info [--json] <entity> <spec> | <spec>
+cr channel set <channel> <component>:<version>
+cr channel unset <channel> <component>
+cr channel list [<component>] [--json]
+cr channel info <channel> [<component>] [--json]
+cr channel delete <channel> [-y]
 ```
 
 `entity` is `component`, `release`, or `target` for `delete`/`list`, and also
 `artifact` for `info`.
+
+`channel` is a separate command, not part of the `component`/`release`/
+`target`/`artifact` hierarchy: a channel is a named pointer (e.g. `stable`,
+`beta`, `dev`) that a component's `set` action points at one of its already-
+uploaded versions. Channel names are global (shared across components); the
+pointer itself is per-component. `channel` takes positional arguments, not
+flags, and always starts with an explicit action (`set`, `unset`, `list`,
+`info`, or `delete`) — there is no spec-shape inference like `delete`/
+`list`/`info` use for the hierarchy commands. See [`channel`](#channel)
+below.
 
 `entity` only needs to be given explicitly when it can't be inferred from the
 shape of `spec` — that is, when `spec` is a bare numeric id, or when `entity`
@@ -140,6 +155,17 @@ cr upload \
   --component app \
   --version 1.4.0 \
   ./bin/app ./lib
+```
+
+Channel examples:
+
+```
+cr channel set stable app:1.4.0
+cr channel info stable app
+cr channel list app
+cr channel list
+cr channel unset stable app
+cr channel delete stable -y
 ```
 
 ---
@@ -220,12 +246,48 @@ release` and `list target` always require a spec.
 depend on. Without it the admin rejects the delete and lists the dependents.
 `-y/--yes` only skips the local confirmation prompt.
 
+## `channel`
+
+```
+cr channel set <channel> <component>:<version>
+cr channel unset <channel> <component>
+cr channel list [<component>] [--json]
+cr channel info <channel> [<component>] [--json]
+cr channel delete <channel> [-y/--yes]
+```
+
+`channel` always takes an explicit action (`set`, `unset`, `list`, `info`,
+or `delete`) as its first argument; there is no spec-shape inference like
+`delete`/`list`/`info` use for the component/release/target hierarchy.
+Arguments are positional, not flags.
+
+* `set <channel> <component>:<version>` points that component's named
+  channel at that version (which must already be uploaded). Creates the
+  channel name if it doesn't exist yet; repoints it if it does.
+* `unset <channel> <component>` removes only that component's pointer — the
+  channel name itself is left alone even if this was its last pointer,
+  since other components may still use it.
+* `list [<component>]` takes an optional component. With none, lists every
+  channel name known to the registry. With one, lists that component's
+  `(channel, version)` pointers.
+* `info <channel> [<component>]` requires the channel; the component is
+  optional. With none, shows the channel name plus how many components have
+  a pointer under it. With one, shows that component's specific pointer
+  (the version it resolves to).
+* `delete <channel>` deletes the channel and every component's pointer for
+  it in one step (a cascade at the database level, not a loop of `unset`
+  calls). Prompts for confirmation (`[y/N]`) unless `-y/--yes` is given,
+  same as the hierarchy `delete` command.
+
+`list`/`info` print human-readable text by default; `--json` selects
+machine-readable output, same as `list`/`info` for the hierarchy commands.
+
 ---
 
 # Configuration Object
 
 Every command JSON includes a tagged `"command"` field (`upload`, `delete`,
-`list`, or `info`). Untagged payloads are rejected.
+`list`, `info`, or `channel`). Untagged payloads are rejected.
 
 Upload example:
 
@@ -261,6 +323,47 @@ component that other targets depend on, `force` must be true or the admin
 rejects the request.
 
 The CLI **does not validate** the semantic meaning of version strings.
+
+`channel` payloads carry a tagged `"command": "channel"` plus an `"action"`
+field (`set`, `unset`, `list`, `info`, or `delete`), `"component"`
+(nullable, omitted for `delete`), `"channel"` (present for
+`set`/`unset`/`info`/`delete`, omitted for `list`), `"version"` (`set`
+only), and `"json"` (`list`/`info` only):
+
+```json
+{
+  "command": "channel",
+  "action": "set",
+  "channel": "stable",
+  "component": "app",
+  "version": "1.4.0"
+}
+```
+
+```json
+{
+  "command": "channel",
+  "action": "list",
+  "component": "app",
+  "json": true
+}
+```
+
+```json
+{
+  "command": "channel",
+  "action": "delete",
+  "channel": "stable"
+}
+```
+
+`delete` deletes the channel and every component's pointer for it — the
+server relies on `ON DELETE CASCADE` from `channel` to `channel_release`
+rather than looping over components itself. It does not accept
+`component` or `version`.
+
+The CLI does not validate the channel name's format or that the version
+exists — those are server-side checks, same as for the other commands.
 
 ---
 
@@ -403,7 +506,8 @@ absolute paths
 paths containing ".."
 ```
 
-`delete` confirmation is local and is not suppressed by `-q`.
+`delete` and `channel delete` confirmation is local and is not suppressed by
+`-q`.
 
 ---
 

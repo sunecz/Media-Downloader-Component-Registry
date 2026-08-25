@@ -1,11 +1,11 @@
 from collections.abc import Sequence
 
-from sqlalchemy import Select, select
+from sqlalchemy import Select, and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from api import schemas
-from api.exceptions import UnresolvableDependencyException
+from api.exceptions import ChannelNotFoundException, UnresolvableDependencyException
 from api.utils import artifact_url
 from core import models
 from core.parser import DatabaseVersionInfo, from_db_version, to_db_version
@@ -105,6 +105,33 @@ def _to_artifacts(
     ]
 
 
+def _channel_release_query(
+    component_name: str,
+    channel_name: str,
+) -> Select[tuple[models.Release]]:
+    """
+    The statement matching `component_name`'s `channel_name` pointer, if any.
+
+    A pure statement builder (no session, no execution) so it can be tested
+    directly against a sync session, the same way `core.resolver`'s
+    statement builders are - the join/filter logic is what's worth testing,
+    not the async plumbing around it.
+    """
+    c = models.Channel
+    cr = models.ChannelRelease
+    comp = models.Component
+    r = models.Release
+
+    return (
+        select(r)
+        .select_from(cr)
+        .join(c, c.id == cr.channel_id)
+        .join(comp, comp.id == cr.component_id)
+        .join(r, and_(r.id == cr.release_id, r.component_id == cr.component_id))
+        .where(c.name == channel_name, comp.name == component_name)
+    )
+
+
 def _to_release_version(release: models.Release) -> str:
     return format_version(
         from_db_version(
@@ -160,11 +187,22 @@ class ResolveService:
         component_name: str,
         min_version: VersionInfo | None,
         max_version: VersionInfo | None,
+        channel: str | None,
         env: Env,
         dist_url_base: str,
     ) -> list[schemas.Artifact]:
-        db_min_version = to_db_version(min_version) if min_version is not None else None
-        db_max_version = to_db_version(max_version) if max_version is not None else None
+        if channel is not None:
+            db_min_version = db_max_version = await self._resolve_channel_version(
+                component_name, channel
+            )
+        else:
+            db_min_version = (
+                to_db_version(min_version) if min_version is not None else None
+            )
+            db_max_version = (
+                to_db_version(max_version) if max_version is not None else None
+            )
+
         stmt = _artifacts_query(
             QueryShape.for_request(env, db_min_version, db_max_version)
         )
@@ -177,6 +215,36 @@ class ResolveService:
 
         rows = (await self._db_session.execute(stmt, params)).tuples().all()
         return _to_artifacts(rows, dist_url_base)
+
+    async def _resolve_channel_version(
+        self,
+        component_name: str,
+        channel: str,
+    ) -> DatabaseVersionInfo:
+        """
+        The release `component_name`'s `channel` currently points at, as a
+        `DatabaseVersionInfo` built straight from the matched row - the
+        caller feeds this into the same exact-pin path an explicit `version=`
+        request takes, so channels never need `core.resolver` to know they
+        exist.
+        """
+        stmt = _channel_release_query(component_name, channel)
+        release = (await self._db_session.execute(stmt)).scalar_one_or_none()
+
+        if release is None:
+            raise ChannelNotFoundException(
+                f"Channel {channel!r} not found for component {component_name!r}"
+            )
+
+        return DatabaseVersionInfo(
+            major=release.major,
+            minor=release.minor,
+            patch=release.patch,
+            extra=release.extra or [],
+            prerelease=release.prerelease,
+            build=release.build,
+            original=release.original,
+        )
 
     async def resolve_component_targets(
         self,

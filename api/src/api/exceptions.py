@@ -19,3 +19,10 @@ class UnresolvableDependencyException(ApiException):
 
     def __init__(self, message: str, *args: object) -> None:
         super().__init__(message, self.status_code, *args)
+
+
+class ChannelNotFoundException(ApiException):
+    status_code = 404
+
+    def __init__(self, message: str, *args: object) -> None:
+        super().__init__(message, self.status_code, *args)

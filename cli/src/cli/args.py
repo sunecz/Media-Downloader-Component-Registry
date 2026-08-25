@@ -400,6 +400,28 @@ def parse_artifact_spec(value: str) -> ArtifactSpecArg:
     return StoragePathSpec(value)
 
 
+class ChannelTargetArg(NamedTuple):
+    """Parsed `<component>:<version>` target for `cr channel set`."""
+    component: str
+    version: str
+
+
+def parse_channel_target(value: str) -> ChannelTargetArg:
+    """Parse a `cr channel set` target: `<component>:<version>`."""
+    component, sep, version = value.partition(":")
+    if not sep:
+        raise argparse.ArgumentTypeError(
+            f"channel set target must be <component>:<version>, got {value!r}"
+        )
+    component = component.strip()
+    version = version.strip()
+    if not component:
+        raise argparse.ArgumentTypeError(f"component is empty in {value!r}")
+    if not version:
+        raise argparse.ArgumentTypeError(f"version is empty in {value!r}")
+    return ChannelTargetArg(component, version)
+
+
 def _validate_spec_for_entity(
     parser: argparse.ArgumentParser,
     entity: str,
@@ -762,6 +784,89 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             f"artifact storage path, or {_ENTITY_SPEC}"
         ),
         with_json=True,
+    )
+
+    channel = subparsers.add_parser(
+        "channel",
+        help="Manage release channel pointers (stable, beta, dev, ...)",
+    )
+    _add_transport_flags(channel)
+    channel_subparsers = channel.add_subparsers(
+        dest="channel_action", required=True
+    )
+
+    channel_set = channel_subparsers.add_parser(
+        "set", help="Point a channel at a component's version"
+    )
+    channel_set.add_argument(
+        "channel", metavar="<channel>", help="Channel name",
+    )
+    channel_set.add_argument(
+        "target",
+        metavar="<component>:<version>",
+        type=parse_channel_target,
+        help="Component and version to point the channel at "
+        "(the version must already be uploaded)",
+    )
+
+    channel_unset = channel_subparsers.add_parser(
+        "unset", help="Remove one component's pointer for a channel"
+    )
+    channel_unset.add_argument(
+        "channel", metavar="<channel>", help="Channel name",
+    )
+    channel_unset.add_argument(
+        "component", metavar="<component>", help="Component name",
+    )
+
+    channel_list = channel_subparsers.add_parser(
+        "list",
+        help="List every channel, or one component's channel pointers",
+    )
+    channel_list.add_argument(
+        "component",
+        nargs="?",
+        default=None,
+        metavar="<component>",
+        help="Limit to this component's channel pointers",
+    )
+    channel_list.add_argument(
+        "--json",
+        action="store_true",
+        help="Print machine-readable JSON instead of text",
+    )
+
+    channel_info = channel_subparsers.add_parser(
+        "info",
+        help="Show a channel, or one component's pointer for it",
+    )
+    channel_info.add_argument(
+        "channel", metavar="<channel>", help="Channel name",
+    )
+    channel_info.add_argument(
+        "component",
+        nargs="?",
+        default=None,
+        metavar="<component>",
+        help="Limit to this component's pointer",
+    )
+    channel_info.add_argument(
+        "--json",
+        action="store_true",
+        help="Print machine-readable JSON instead of text",
+    )
+
+    channel_delete = channel_subparsers.add_parser(
+        "delete", help="Delete a channel and every component's pointer for it"
+    )
+    channel_delete.add_argument(
+        "channel", metavar="<channel>", help="Channel name",
+    )
+    channel_delete.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip the interactive confirmation prompt",
     )
 
     ns = parser.parse_args(argv)

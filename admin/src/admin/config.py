@@ -3,6 +3,7 @@ from typing import Literal
 
 from admin.errors import ValidationError
 from admin.validate import (
+    validate_channel_name,
     validate_component_name,
     validate_version,
     version_sort_key,
@@ -117,9 +118,19 @@ class InfoCommand(msgspec.Struct, frozen=True, tag="info", tag_field="command"):
     json: bool = False
 
 
+class ChannelCommand(msgspec.Struct, frozen=True, tag="channel", tag_field="command"):
+    action: Literal["set", "unset", "list", "info", "delete"]
+    component: str | None = None
+    channel: str | None = None
+    version: str | None = None
+    json: bool = False
+
+
 type QueryCommand = DeleteCommand | ListCommand | InfoCommand
-type Command = UploadCommand | DeleteCommand | ListCommand | InfoCommand
-type _WireCommand = _RawUploadCommand | DeleteCommand | ListCommand | InfoCommand
+type Command = UploadCommand | DeleteCommand | ListCommand | InfoCommand | ChannelCommand
+type _WireCommand = (
+    _RawUploadCommand | DeleteCommand | ListCommand | InfoCommand | ChannelCommand
+)
 
 
 def _validate_constraints(
@@ -231,7 +242,9 @@ def _validate_command(cmd: QueryCommand) -> Command:
     has_arch = cmd.arch is not None
 
     if isinstance(cmd, DeleteCommand) and cmd.force and cmd.entity != "component":
-        raise ValidationError("--force is only valid when deleting a component")
+        raise ValidationError(
+            "--force is only valid when deleting a component"
+        )
 
     if has_version:
         assert cmd.version is not None
@@ -316,6 +329,58 @@ def _validate_command(cmd: QueryCommand) -> Command:
     return cmd
 
 
+def _validate_channel_command(cmd: ChannelCommand) -> ChannelCommand:
+    """Check that `cmd` carries exactly the identifying fields for `cmd.action`."""
+    match cmd.action:
+        case "set":
+            if cmd.component is None or cmd.channel is None or cmd.version is None:
+                raise ValidationError(
+                    "channel set requires component, channel, and version"
+                )
+            validate_component_name(cmd.component)
+            validate_channel_name(cmd.channel)
+            validate_version(cmd.version)
+        case "unset":
+            if cmd.component is None or cmd.channel is None:
+                raise ValidationError(
+                    "channel unset requires component and channel"
+                )
+            if cmd.version is not None:
+                raise ValidationError("channel unset does not accept version")
+            validate_component_name(cmd.component)
+            validate_channel_name(cmd.channel)
+        case "info":
+            if cmd.channel is None:
+                raise ValidationError("channel info requires channel")
+            if cmd.version is not None:
+                raise ValidationError("channel info does not accept version")
+            validate_channel_name(cmd.channel)
+            if cmd.component is not None:
+                validate_component_name(cmd.component)
+        case "list":
+            if cmd.version is not None:
+                raise ValidationError("channel list does not accept version")
+            if cmd.channel is not None:
+                raise ValidationError(
+                    "channel list does not accept channel; use info to look "
+                    "up a single channel"
+                )
+            if cmd.component is not None:
+                validate_component_name(cmd.component)
+        case "delete":
+            if cmd.channel is None:
+                raise ValidationError("channel delete requires channel")
+            if cmd.component is not None:
+                raise ValidationError(
+                    "channel delete does not accept component; it deletes the "
+                    "channel and every component's pointer for it"
+                )
+            if cmd.version is not None:
+                raise ValidationError("channel delete does not accept version")
+            validate_channel_name(cmd.channel)
+    return cmd
+
+
 def _validate_upload_command(raw: _RawUploadCommand) -> UploadCommand:
     _validate_constraints(raw.target.constraints)
     dependencies = _validate_dependencies(raw.dependencies)
@@ -339,7 +404,10 @@ def parse_command(raw_bytes: bytes) -> Command:
     except msgspec.DecodeError as exc:
         raise ValidationError("Malformed JSON in config payload") from exc
 
-    if isinstance(raw, _RawUploadCommand):
-        return _validate_upload_command(raw)
-
-    return _validate_command(raw)
+    match raw:
+        case _RawUploadCommand():
+            return _validate_upload_command(raw)
+        case ChannelCommand():
+            return _validate_channel_command(raw)
+        case _:
+            return _validate_command(raw)

@@ -7,6 +7,7 @@ import io
 import pytest
 
 from cli.args import (
+    ChannelTargetArg,
     EntityIdSpec,
     EntityKeySpec,
     RangeConstraintArg,
@@ -18,6 +19,7 @@ from cli.args import (
     parse_entity_spec,
 )
 from cli.protocol import (
+    build_channel_config,
     build_delete_config,
     build_info_config,
     build_list_config,
@@ -344,3 +346,97 @@ def test_parse_args_too_many_tokens() -> None:
     assert "too many arguments" in _parse_err(
         ["list", "component", "ffmpeg", "extra"]
     )
+
+
+def test_parse_args_channel_set() -> None:
+    ns = _parse_ok(["channel", "set", "stable", "app:1.4.2"])
+    assert ns.command == "channel"
+    assert ns.channel_action == "set"
+    assert ns.channel == "stable"
+    assert ns.target == ChannelTargetArg("app", "1.4.2")
+    assert build_channel_config(ns) == {
+        "command": "channel",
+        "action": "set",
+        "channel": "stable",
+        "component": "app",
+        "version": "1.4.2",
+    }
+
+
+def test_parse_args_channel_set_rejects_missing_colon() -> None:
+    assert "must be <component>:<version>" in _parse_err(
+        ["channel", "set", "stable", "app"]
+    )
+
+
+def test_parse_args_channel_unset() -> None:
+    ns = _parse_ok(["channel", "unset", "stable", "app"])
+    assert build_channel_config(ns) == {
+        "command": "channel",
+        "action": "unset",
+        "channel": "stable",
+        "component": "app",
+    }
+
+
+def test_parse_args_channel_list() -> None:
+    ns = _parse_ok(["channel", "list"])
+    assert ns.component is None
+    assert build_channel_config(ns) == {
+        "command": "channel",
+        "action": "list",
+        "component": None,
+        "json": False,
+    }
+    scoped_ns = _parse_ok(["channel", "list", "app", "--json"])
+    assert build_channel_config(scoped_ns) == {
+        "command": "channel",
+        "action": "list",
+        "component": "app",
+        "json": True,
+    }
+
+
+def test_parse_args_channel_info() -> None:
+    ns = _parse_ok(["channel", "info", "stable"])
+    assert build_channel_config(ns) == {
+        "command": "channel",
+        "action": "info",
+        "channel": "stable",
+        "component": None,
+        "json": False,
+    }
+    scoped_ns = _parse_ok(["channel", "info", "stable", "app", "--json"])
+    assert build_channel_config(scoped_ns) == {
+        "command": "channel",
+        "action": "info",
+        "channel": "stable",
+        "component": "app",
+        "json": True,
+    }
+
+
+def test_parse_args_channel_delete() -> None:
+    ns = _parse_ok(["channel", "delete", "stable", "-y"])
+    assert ns.yes is True
+    assert build_channel_config(ns) == {
+        "command": "channel",
+        "action": "delete",
+        "channel": "stable",
+    }
+    default_ns = _parse_ok(["channel", "delete", "stable"])
+    assert default_ns.yes is False
+
+
+def test_parse_args_channel_requires_action() -> None:
+    assert _parse_err(["channel"]) != ""
+
+
+def test_parse_args_channel_set_requires_positionals() -> None:
+    err = _parse_err(["channel", "set", "stable"])
+    assert "required" in err.lower()
+
+
+def test_parse_args_channel_delete_requires_channel() -> None:
+    err = _parse_err(["channel", "delete"])
+    assert "required" in err.lower()
