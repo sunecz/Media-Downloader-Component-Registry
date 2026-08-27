@@ -92,6 +92,8 @@ def _to_artifacts(
 
     return [
         schemas.Artifact(
+            component=component,
+            version=version,
             url=artifact_url(dist_url_base, artifact.storage_path),
             install_path=artifact.install_path,
             digest=f"{artifact.hash_alg}:{artifact.hash_hex}",
@@ -100,8 +102,8 @@ def _to_artifacts(
             encoded_size=artifact.encoded_size_bytes,
             executable=artifact.is_executable,
         )
-        for _, _, artifact in rows
-        if artifact is not None
+        for component, version, artifact in rows
+        if version is not None and artifact is not None
     ]
 
 

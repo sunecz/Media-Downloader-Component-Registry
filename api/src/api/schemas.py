@@ -26,6 +26,8 @@ class Component(Model):
 
 
 class Artifact(Model):
+    component: str
+    version: str
     url: str
     install_path: str
     digest: str
