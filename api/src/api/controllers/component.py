@@ -1,20 +1,21 @@
 from litestar import Controller, get
 from litestar.exceptions import HTTPException
-from litestar.params import Parameter
 
 from api import schemas
-from api.exceptions import ValidationException
-from api.factories import create_env
+from api.controllers.helpers import (
+    CHANNEL_PARAMETER,
+    resolve_artifacts_response,
+)
 from api.services.resolver import ResolveService
 from api.settings import Settings
 
 
 class ComponentController(Controller):
-    path = ""
+    path = "/components"
     tags = ["Components"]
 
     @get(
-        path="/components",
+        path="",
         summary="List all components",
         description=(
             "Returns a list of all components registered in the registry."
@@ -27,7 +28,7 @@ class ComponentController(Controller):
         return await resolve_service.resolve_components()
 
     @get(
-        path="/components/{component_name:str}/targets",
+        path="/{component_name:str}/targets",
         summary="List supported platforms for a component",
         description=(
             "Returns a list of targets with OS, architecture, release version, "
@@ -53,7 +54,7 @@ class ComponentController(Controller):
         return targets
 
     @get(
-        path="/components/{component_name:str}/artifacts",
+        path="/{component_name:str}/artifacts",
         summary="Get artifacts for a component",
         description=(
             "Returns a list of artifacts with download URLs and install metadata "
@@ -78,38 +79,14 @@ class ComponentController(Controller):
         release_descriptor: schemas.ReleaseDescriptor,
         target_descriptor: schemas.TargetDescriptor,
         target_constraints_descriptor: schemas.TargetConstraintsDescriptor,
-        channel: str | None = Parameter(
-            default=None,
-            description=(
-                "Release channel to resolve (e.g. stable, beta, dev), in place "
-                "of an explicit version. Mutually exclusive with version."
-            ),
-        ),
+        channel: str | None = CHANNEL_PARAMETER,
     ) -> list[schemas.Artifact]:
-        if channel is not None and (
-            release_descriptor.min_version is not None
-            or release_descriptor.max_version is not None
-        ):
-            raise ValidationException(
-                "version and channel are mutually exclusive"
-            )
-
-        dist_url_base = settings.dist_url_base
-        env = create_env(target_descriptor, target_constraints_descriptor)
-
-        artifacts = await resolve_service.resolve_component_artifacts(
+        return await resolve_artifacts_response(
+            settings=settings,
+            resolve_service=resolve_service,
             component_name=component_name,
-            min_version=release_descriptor.min_version,
-            max_version=release_descriptor.max_version,
+            release_descriptor=release_descriptor,
+            target_descriptor=target_descriptor,
+            target_constraints_descriptor=target_constraints_descriptor,
             channel=channel,
-            env=env,
-            dist_url_base=dist_url_base,
         )
-
-        if not artifacts:
-            raise HTTPException(
-                status_code=404,
-                detail="Matching target was not found",
-            )
-
-        return artifacts

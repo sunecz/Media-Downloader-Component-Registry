@@ -12,6 +12,7 @@ from litestar.plugins.sqlalchemy import (
 )
 
 from api.controllers.component import ComponentController
+from api.controllers.registry import RegistryController
 from api.dependencies import (
     get_release_descriptor,
     get_resolve_service,
@@ -36,7 +37,7 @@ def handle_api_exception(
 
 settings = _get_settings()
 app = Litestar(
-    route_handlers=[ComponentController],
+    route_handlers=[ComponentController, RegistryController],
     logging_config=LOGGING_CONFIG,
     openapi_config=OpenAPIConfig(
         title="Media Downloader Component Registry API",
