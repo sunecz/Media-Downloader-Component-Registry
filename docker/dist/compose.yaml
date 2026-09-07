@@ -1,0 +1,26 @@
+name: mdcr-dist
+
+services:
+  nginx:
+    image: nginx:alpine
+    container_name: mdcr-dist
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${DIST_PORT}:80"
+    volumes:
+      - "${DIST_ROOT_PATH}:/srv/files:ro"
+      - "./nginx.conf:/etc/nginx/nginx.conf:ro"
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+networks:
+  default:
+    name: net-mdcr
+    external: true

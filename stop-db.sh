@@ -2,4 +2,4 @@
 set -euo pipefail
 
 source .envrc
-docker compose -f docker/common/compose.yaml down
+docker compose -f docker/db/compose.yaml down
