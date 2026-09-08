@@ -43,6 +43,7 @@ alembic/versions/*.pyc
 
 # Lock files
 *.lock
+!uv.lock
 
 # Included files
 !docker/dist/
