@@ -2,8 +2,8 @@ name: mdcr-db
 
 services:
   postgres:
-    image: postgres:18-alpine
     container_name: mdcr-db
+    image: postgres:18.6-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${DB_USER}
