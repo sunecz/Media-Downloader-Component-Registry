@@ -10,6 +10,7 @@ services:
     volumes:
       - "${DIST_ROOT_PATH}:/srv/files:ro"
       - "${DIST_NGINX_CONF_PATH:-./nginx.conf}:/etc/nginx/nginx.conf:ro"
+      - "${DIST_NGINX_CERT_PATH:-./certs}:/etc/certs:ro"
     tmpfs:
       - /var/cache/nginx
       - /var/run
