@@ -19,24 +19,26 @@ a relatively safe environment variable injection, you may do as follows:
 
 1. Create a wrapper that ignores whatever command SSH was asked to run and
    always loads the secrets and execs the admin backend:
-   ```bash
-   cat <<'EOF' > /usr/local/sbin/cr-admin-shell
-   #!/bin/bash
-   set -a
-   source <secrets-file>
-   set +a
-   exec <repo-path>/admin/entrypoint.sh
-   EOF
-   chmod +x /usr/local/sbin/cr-admin-shell
-   echo /usr/local/sbin/cr-admin-shell >> /etc/shells
-   ```
+```
+cat <<'EOF' > /usr/local/sbin/cr-admin-shell
+#!/bin/bash
+set -a
+source <secrets-file>
+set +a
+exec <repo-path>/admin/entrypoint.sh
+EOF
+chmod +x /usr/local/sbin/cr-admin-shell
+echo /usr/local/sbin/cr-admin-shell >> /etc/shells
+```
 2. Create a dedicated deploy user with that wrapper as its login shell —
    sshd invokes a user's shell as `<shell> -c <command>` for any
    `ssh host command`, so this is all it takes, no `sshd_config` changes:
-   `useradd --system --create-home --shell /usr/local/sbin/cr-admin-shell <deploy-user>`
+```
+useradd --system --create-home --shell /usr/local/sbin/cr-admin-shell <deploy-user>
+```
 3. Store real secrets outside the repo, readable only by that user:
-   ```
-   DATABASE_URL=postgresql://...
-   STORAGE_PATH=/var/lib/cr/storage
-   ```
+```
+DATABASE_URL=postgresql://...
+STORAGE_PATH=/var/lib/cr/storage
+```
 4. Point the CLI's server config at `<deploy-user>@<host>`.
