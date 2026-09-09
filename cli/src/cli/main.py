@@ -57,7 +57,7 @@ def _open_admin_process(parsed: argparse.Namespace) -> subprocess.Popen[bytes]:
             )
             sys.exit(1)
         return subprocess.Popen(
-            [sys.executable, str(entry)],
+            [str(entry)],
             stdin=subprocess.PIPE,
             stdout=sys.stdout,
             stderr=sys_stderr,

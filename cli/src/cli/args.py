@@ -578,7 +578,7 @@ def _add_transport_flags(parser: argparse.ArgumentParser) -> None:
         default=None,
         type=Path,
         metavar="<path>",
-        help="Filesystem path to admin entrypoint.py (required with --local)",
+        help="Filesystem path to admin entrypoint.sh (required with --local)",
     )
     parser.add_argument(
         "-q",

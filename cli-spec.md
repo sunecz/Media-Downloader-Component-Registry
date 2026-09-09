@@ -26,7 +26,7 @@ CLI (local)
 [protocol stream]
    │
    ▼
-ssh <server> /opt/cr/admin/entrypoint.py
+ssh <server> /opt/cr/admin/entrypoint.sh
    │
    ▼
 Admin executor (server)
@@ -434,7 +434,7 @@ The CLI runs the remote executor using `ssh`.
 Example:
 
 ```
-ssh <host> /opt/cr/admin/entrypoint.py
+ssh <host> /opt/cr/admin/entrypoint.sh
 ```
 
 The protocol stream is piped to **stdin** of the remote process.
@@ -443,7 +443,7 @@ Implementation example:
 
 ```python
 subprocess.Popen(
-    ["ssh", host, "/opt/cr/admin/entrypoint.py"],
+    ["ssh", host, "/opt/cr/admin/entrypoint.sh"],
     stdin=subprocess.PIPE,
 )
 ```
@@ -473,7 +473,7 @@ Example:
 ```toml
 [servers.prod]
 host = "cr.example.org"
-path = "/opt/cr/admin/entrypoint.py"
+path = "/opt/cr/admin/entrypoint.sh"
 ```
 
 Default server may be defined.

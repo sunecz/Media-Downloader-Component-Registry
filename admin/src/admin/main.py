@@ -4,7 +4,7 @@ Orchestrate the admin backend.
 Reads a framed protocol stream from stdin, processes the command, and exits
 with a meaningful exit code. Intended to be invoked via SSH:
 
-    ssh <host> /opt/cr/admin/entrypoint.py
+    ssh <host> /opt/cr/admin/entrypoint.sh
 
 Exit codes:
 

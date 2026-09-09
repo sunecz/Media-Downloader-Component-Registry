@@ -40,7 +40,7 @@ def load_server_config(server_alias: str | None) -> tuple[str, str]:
         raise SystemExit(f"Server {server_alias!r} not found in config")
 
     host = server.get("host")
-    path = server.get("path", "/opt/cr/admin/entrypoint.py")
+    path = server.get("path", "/opt/cr/admin/entrypoint.sh")
 
     if not host:
         raise SystemExit(f"Server {server_alias!r} has no 'host' in config")
