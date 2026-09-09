@@ -40,10 +40,10 @@ app = Litestar(
     route_handlers=[ComponentController, RegistryController],
     logging_config=LOGGING_CONFIG,
     openapi_config=OpenAPIConfig(
-        title="Media Downloader Component Registry API",
-        description="Resolve component releases and artifacts for a target platform.",
+        title="MDCR API",
+        description="Media Downloader Component Registry API for resolving component releases and artifacts for a target platform.",
         version="0.0.1",
-        path="/",
+        path="/docs",
         render_plugins=[SwaggerRenderPlugin(path="/docs")],
         servers=[],
     ),
