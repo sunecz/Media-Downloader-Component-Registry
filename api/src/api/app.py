@@ -2,7 +2,7 @@ from typing import Any
 
 from litestar import Litestar, Request, Response
 from litestar.di import Provide
-from litestar.openapi.config import OpenAPIConfig
+from litestar.openapi.config import OpenAPIConfig, Server
 from litestar.openapi.plugins import SwaggerRenderPlugin
 from litestar.plugins.sqlalchemy import (
     AsyncSessionConfig,
@@ -45,7 +45,10 @@ app = Litestar(
         version="0.0.1",
         path="/docs",
         render_plugins=[SwaggerRenderPlugin(path="/docs")],
-        servers=[],
+        servers=[*(
+            [Server(url=settings.openapi_server_url)]
+            if settings.openapi_server_url else []
+        )],
     ),
     plugins=[
         SQLAlchemyInitPlugin(

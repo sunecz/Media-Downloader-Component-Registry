@@ -7,6 +7,7 @@ class Settings:
     database_url: str
     dist_url_base: str
     default_component: str
+    openapi_server_url: str
 
 
 def _get_database_url() -> str:
@@ -30,9 +31,17 @@ def _get_default_component() -> str:
     return default_component
 
 
+def _get_openapi_server_url() -> str:
+    openapi_server_url = os.environ.get("OPENAPI_SERVER_URL")
+    if not openapi_server_url:
+        raise ValueError("OPENAPI_SERVER_URL is not set")
+    return openapi_server_url
+
+
 def get_settings() -> Settings:
     return Settings(
         database_url=_get_database_url(),
         dist_url_base=_get_dist_url_base(),
         default_component=_get_default_component(),
+        openapi_server_url=_get_openapi_server_url(),
     )
