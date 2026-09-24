@@ -55,7 +55,7 @@ from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.base import ReadOnlyColumnCollection
 from sqlalchemy.sql.elements import BindParameter, KeyedColumnElement
 from sqlalchemy.sql.expression import ColumnElement
-from sqlalchemy.sql.selectable import LateralFromClause, Select
+from sqlalchemy.sql.selectable import FromClause, LateralFromClause, Select, Subquery
 
 from core.models import (
     Artifact,
@@ -713,18 +713,15 @@ def _resolve_best_target_for_dependency(
     return _resolve_best_target_for_candidates(candidates.c, env)
 
 
-def _resolve_artifacts_query_for_target(
-    root_target: LateralFromClause,
+def _resolve_target_tree(
+    root_target: FromClause,
     env: _EnvBinds,
-) -> Select[tuple[str, str, Artifact]]:
+) -> Subquery:
     """
-    Walk the root target's dependency tree and select matching artifacts.
+    Walk the root target's dependency tree and return unique target identities.
 
     Unresolved and conflicting dependencies are kept as separate rows.
     """
-    comp = Component
-    r = Release
-    a = Artifact
     d = TargetDependency
     dc = TargetDependencyConstraint
 
@@ -780,6 +777,20 @@ def _resolve_artifacts_query_for_target(
         .subquery("resolved_unique")
     )
 
+    return resolved_unique
+
+
+def _resolve_artifacts_query_for_target(
+    root_target: LateralFromClause,
+    env: _EnvBinds,
+) -> Select[tuple[str, str, Artifact]]:
+    """Walk a root target's dependency tree and select its artifacts."""
+    comp = Component
+    r = Release
+    a = Artifact
+
+    resolved_unique = _resolve_target_tree(root_target, env)
+
     return (
         select(
             comp.name.label("component"),
@@ -792,6 +803,35 @@ def _resolve_artifacts_query_for_target(
         .outerjoin(a, a.target_id == resolved_unique.c.target_id)
         .order_by(comp.name, a.storage_path)
     )
+
+
+def resolve_target_tree_query(
+    target_id: int,
+    env: Env,
+) -> Select[tuple[int, int | None, int | None]]:
+    """Resolve a stored target and its full dependency tree for ``env``."""
+    env_binds = _env_binds(_env_constraint_kinds(env))
+    root_target = (
+        select(
+            Release.component_id,
+            Target.release_id,
+            Target.id.label("target_id"),
+        )
+        .join(Release, Release.id == Target.release_id)
+        .where(Target.id == target_id)
+        .subquery("root_target")
+    )
+    resolved_unique = _resolve_target_tree(root_target, env_binds)
+    return select(
+        resolved_unique.c.component_id,
+        resolved_unique.c.release_id,
+        resolved_unique.c.target_id,
+    )
+
+
+def resolve_target_tree_params(env: Env) -> dict[str, Any]:
+    """Return environment bind values for ``resolve_target_tree_query``."""
+    return _env_params(env)
 
 
 type RootMode = Literal[

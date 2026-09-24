@@ -14,6 +14,7 @@ from cli.args import (
     ExactDependencyArg,
     RangeConstraintArg,
     RangeDependencyArg,
+    ResolveEnvironmentArg,
     StoragePathSpec,
     StrConstraintArg,
 )
@@ -142,6 +143,16 @@ def _query_config(
     }
     if include_json:
         config["json"] = args.json
+    resolve = getattr(args, "resolve", None)
+    if isinstance(resolve, ResolveEnvironmentArg):
+        config["resolve"] = {
+            "os": resolve.os,
+            "arch": resolve.arch,
+            "constraints": [
+                _constraint_config(constraint)
+                for constraint in resolve.constraints
+            ],
+        }
     if command == "delete":
         config["force"] = bool(getattr(args, "force", False))
     return config

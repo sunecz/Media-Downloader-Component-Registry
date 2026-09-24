@@ -22,9 +22,10 @@ from admin.query import (
 
 from .db_factories import (
     add_int_constraint,
-    add_str_constraint,
+    add_dependency_int_constraint,
     make_artifact,
     make_component,
+    make_dependency,
     make_release,
     make_target,
 )
@@ -89,8 +90,7 @@ def test_list_release_targets(db_session: Session) -> None:
     release = make_release(db_session, component, 7, 1, 1)
     linux = make_target(db_session, release, "linux", "amd64")
     windows = make_target(db_session, release, "windows", "amd64")
-    add_int_constraint(db_session, windows, "windows_major", min_int=10)
-    add_str_constraint(db_session, windows, "channel", "stable")
+    add_int_constraint(db_session, windows, "windows_version_major", min_int=10)
 
     items = cast(
         list[TargetListItem],
@@ -104,12 +104,11 @@ def test_list_release_targets(db_session: Session) -> None:
     assert by_id[linux.id].constraints == ()
     assert by_id[windows.id].arch == "amd64"
     kinds = [c.kind for c in by_id[windows.id].constraints]
-    assert kinds == ["channel", "windows_major"]
+    assert kinds == ["windows_version_major"]
 
     text = render_text(items)
     assert "linux/amd64" in text
-    assert "windows_major:>=10" in text
-    assert "channel:=stable" in text
+    assert "windows_version_major:>=10" in text
 
 
 def test_list_target_artifacts(db_session: Session) -> None:
@@ -169,7 +168,7 @@ def test_info_target(db_session: Session) -> None:
     component = make_component(db_session, "ffmpeg")
     release = make_release(db_session, component, 7, 1, 1)
     target = make_target(db_session, release, None, None)
-    add_int_constraint(db_session, target, "windows_major", min_int=10)
+    add_int_constraint(db_session, target, "windows_version_major", min_int=10)
     make_artifact(db_session, target, "a.gz")
     make_artifact(db_session, target, "b.gz")
 
@@ -192,7 +191,123 @@ def test_info_target(db_session: Session) -> None:
     assert info.artifact_count == 2
     text = render_text(info)
     assert "os: any" in text
-    assert "windows_major:>=10" in text
+    assert "windows_version_major:>=10" in text
+
+
+def test_info_target_includes_dependency_declarations(db_session: Session) -> None:
+    app = make_component(db_session, "app")
+    app_release = make_release(db_session, app, 1, 4, 0)
+    target = make_target(db_session, app_release, "linux", "amd64")
+    lib = make_component(db_session, "lib")
+    dependency = make_dependency(
+        db_session,
+        target,
+        lib,
+        min_major=1,
+        min_minor=2,
+        min_patch=3,
+        min_extra=[],
+        min_prerelease=None,
+        max_major=2,
+        max_minor=0,
+        max_patch=0,
+        max_extra=[],
+        max_prerelease=None,
+    )
+    add_dependency_int_constraint(
+        db_session, dependency, "windows_version_major", min_int=11, max_int=11
+    )
+
+    info = run_info(db_session, _cmd(InfoCommand, "target", id=target.id))
+
+    assert isinstance(info, TargetInfo)
+    assert len(info.dependencies) == 1
+    declared = info.dependencies[0]
+    assert declared.component_id == lib.id
+    assert declared.component == "lib"
+    assert declared.spec == (
+        "lib:>=1.2.3,<=2.0.0@any/any#windows_version_major:=11"
+    )
+    text = render_text(info)
+    assert "dependencies:" in text
+    assert (
+        "  lib:>=1.2.3,<=2.0.0@any/any#windows_version_major:=11"
+    ) in text
+    payload = json.loads(render_json(info))
+    assert payload["dependencies"][0]["component"] == "lib"
+    assert payload["dependencies"][0]["spec"] == (
+        "lib:>=1.2.3,<=2.0.0@any/any#windows_version_major:=11"
+    )
+
+
+def test_info_target_resolves_full_dependency_tree(db_session: Session) -> None:
+    app = make_component(db_session, "app")
+    app_release = make_release(db_session, app, 1, 4, 0)
+    root = make_target(db_session, app_release, "linux", "amd64")
+    lib = make_component(db_session, "lib")
+    lib_release = make_release(db_session, lib, 2, 0, 0)
+    generic = make_target(db_session, lib_release, None, None)
+    specific = make_target(db_session, lib_release, "linux", "amd64")
+    add_int_constraint(
+        db_session, specific, "windows_version_major", min_int=11, max_int=11
+    )
+    make_artifact(db_session, specific, "lib.gz")
+    dependency = make_dependency(db_session, root, lib)
+    skipped = make_dependency(db_session, root, lib, os="windows")
+    unavailable = make_component(db_session, "unavailable")
+    unresolved = make_dependency(db_session, root, unavailable)
+    plugin = make_component(db_session, "plugin")
+    plugin_release = make_release(db_session, plugin, 1, 0, 0)
+    plugin_target = make_target(db_session, plugin_release, "linux", "amd64")
+    make_dependency(db_session, specific, plugin)
+
+    info = run_info(
+        db_session,
+        _cmd(
+            InfoCommand,
+            "target",
+            id=root.id,
+            resolve={
+                "os": "linux",
+                "arch": "amd64",
+                "constraints": [
+                    {
+                        "type": "range",
+                        "name": "windows_version_major",
+                        "min": 11,
+                        "max": 11,
+                    },
+                ],
+            },
+        ),
+    )
+
+    assert isinstance(info, TargetInfo)
+    by_id = {item.id: item for item in info.dependencies}
+    assert by_id[dependency.id].spec == "lib:any@any/any"
+    assert by_id[skipped.id].spec == "lib:any@windows/any"
+    assert by_id[unresolved.id].spec == "unavailable:any@any/any"
+    resolved = {
+        item.component: item.target
+        for item in info.resolved_targets
+        if item.target is not None
+    }
+    assert resolved["app"] is not None
+    assert resolved["lib"] is not None
+    assert resolved["lib"].id == specific.id
+    assert resolved["lib"].id != generic.id
+    assert resolved["plugin"] is not None
+    assert resolved["plugin"].id == plugin_target.id
+    assert any(
+        item.component == "unavailable" and item.target is None
+        for item in info.resolved_targets
+    )
+    text = render_text(info)
+    assert "dependencies:\n  lib:any@any/any" in text
+    assert "resolved_targets:" in text
+    assert "  lib:2.0.0@linux/amd64#windows_version_major:=11" in text
+    assert "  plugin:1.0.0@linux/amd64" in text
+    assert "  unavailable:unresolved" in text
 
 
 def test_info_artifact(db_session: Session) -> None:

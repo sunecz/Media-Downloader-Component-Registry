@@ -25,6 +25,7 @@ def _settings(**overrides: object) -> Settings:
         "database_url": "postgresql+asyncpg://example",
         "dist_url_base": "https://cdn.example.test",
         "default_component": "application",
+        "openapi_server_url": "/",
     }
     values.update(overrides)
     return Settings(**cast(dict[str, str], values))
@@ -67,6 +68,7 @@ def test_get_settings_requires_default_component(
     monkeypatch.setenv("DATABASE_URL", "postgresql://example")
     monkeypatch.setenv("DIST_URL_BASE", "https://cdn.example.test")
     monkeypatch.delenv("DEFAULT_COMPONENT", raising=False)
+    monkeypatch.setenv("OPENAPI_SERVER_URL", "/")
 
     with pytest.raises(ValueError, match="DEFAULT_COMPONENT is not set"):
         get_settings()
@@ -78,6 +80,7 @@ def test_get_settings_reads_default_component(
     monkeypatch.setenv("DATABASE_URL", "postgresql://example")
     monkeypatch.setenv("DIST_URL_BASE", "https://cdn.example.test")
     monkeypatch.setenv("DEFAULT_COMPONENT", "application")
+    monkeypatch.setenv("OPENAPI_SERVER_URL", "/")
 
     settings = get_settings()
 

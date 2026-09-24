@@ -72,7 +72,7 @@ cr upload [OPTIONS] <inputs...>
 cr delete [-y] <entity> <spec> | <spec>
 cr list [--json] --all component
 cr list [--json] <entity> <spec> | <spec>
-cr info [--json] <entity> <spec> | <spec>
+cr info [--json] [--resolve <os>/<arch>[#<constraint>...]] <entity> <spec> | <spec>
 cr channel set <channel> <component>:<version>
 cr channel unset <channel> <component>
 cr channel list [<component>] [--json]
@@ -233,7 +233,7 @@ Each input can be:
 cr delete [-y/--yes] [--force] <entity> <spec> | <spec>
 cr list [--json] --all component
 cr list [--json] <entity> <spec> | <spec>
-cr info [--json] <entity> <spec> | <spec>
+cr info [--json] [--resolve <os>/<arch>[#<constraint>...]] <entity> <spec> | <spec>
 ```
 
 `entity` only needs to be given explicitly when it can't be inferred from
@@ -245,6 +245,20 @@ release` and `list target` always require a spec.
 `--force` is required when deleting a component that other targets still
 depend on. Without it the admin rejects the delete and lists the dependents.
 `-y/--yes` only skips the local confirmation prompt.
+
+`info target --resolve` additionally resolves the target's full dependency tree
+for a concrete runtime environment. Its value is
+`<os>/<arch>[#<constraint>...]`; both platform values are required and each
+constraint must use an exact `=value` clause, for example:
+
+```
+cr info target app:1.4.0@windows/amd64 \
+  --resolve windows/amd64#windows_version_major:=11
+```
+
+The target's dependency declarations are always shown. With `--resolve`, the
+output also lists every resolved target in the recursive dependency tree,
+including unresolved nodes and conflicting target selections.
 
 ## `channel`
 

@@ -65,6 +65,12 @@ class TargetConfig(msgspec.Struct, frozen=True):
     constraints: list[ConstraintConfig] = []
 
 
+class ResolveEnvironmentConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    os: str
+    arch: str
+    constraints: list[ConstraintConfig] = []
+
+
 class _RawUploadCommand(msgspec.Struct, frozen=True, tag="upload", tag_field="command"):
     component: str
     version: str
@@ -116,6 +122,7 @@ class InfoCommand(msgspec.Struct, frozen=True, tag="info", tag_field="command"):
     constraints: list[ConstraintConfig] = []
     storage_path: str | None = None
     json: bool = False
+    resolve: ResolveEnvironmentConfig | None = None
 
 
 class ChannelCommand(msgspec.Struct, frozen=True, tag="channel", tag_field="command"):
@@ -240,11 +247,16 @@ def _validate_command(cmd: QueryCommand) -> Command:
     has_constraints = bool(cmd.constraints)
     has_os = cmd.os is not None
     has_arch = cmd.arch is not None
+    resolve = cmd.resolve if isinstance(cmd, InfoCommand) else None
 
     if isinstance(cmd, DeleteCommand) and cmd.force and cmd.entity != "component":
         raise ValidationError(
             "--force is only valid when deleting a component"
         )
+    if resolve is not None:
+        if cmd.entity != "target":
+            raise ValidationError("--resolve is only valid for target info")
+        _validate_constraints(resolve.constraints, "resolve.constraints")
 
     if has_version:
         assert cmd.version is not None

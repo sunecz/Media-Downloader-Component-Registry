@@ -197,6 +197,45 @@ _DEPENDENCY_FORMS = (
 type ConstraintArg = RangeConstraintArg | StrConstraintArg
 
 
+class ResolveEnvironmentArg(NamedTuple):
+    """Concrete runtime environment used to resolve target dependencies."""
+    os: str
+    arch: str
+    constraints: tuple[ConstraintArg, ...]
+
+
+def parse_resolve_environment(value: str) -> ResolveEnvironmentArg:
+    """Parse `<os>/<arch>[#<name>:=<value>]...` into a concrete environment."""
+    chunks = _split_unquoted(value, "#")
+    scope = chunks[0]
+    try:
+        os, arch = _split_platform_pair(scope, "any")
+    except argparse.ArgumentTypeError as exc:
+        raise argparse.ArgumentTypeError(
+            f"resolve environment must start with <os>/<arch> in {value!r}"
+        ) from exc
+    if os is None or arch is None or "/" not in scope:
+        raise argparse.ArgumentTypeError(
+            f"resolve environment requires concrete <os>/<arch> in {value!r}"
+        )
+
+    constraints = _parse_constraint_chunks(
+        chunks[1:], value=value, label="resolve environment"
+    )
+    non_exact = [
+        constraint
+        for constraint in constraints
+        if isinstance(constraint, RangeConstraintArg)
+        and constraint.min != constraint.max
+    ]
+    if non_exact:
+        raise argparse.ArgumentTypeError(
+            "resolve environment constraints must use exact '=value' clauses"
+        )
+
+    return ResolveEnvironmentArg(os, arch, tuple(constraints))
+
+
 def _parse_numeric_id(value: str) -> int | None:
     """Return an int id when `value` is an ASCII digit string, else None."""
     if value.isascii() and value.isdigit():
@@ -599,6 +638,7 @@ def _add_lookup_parser(
     with_yes: bool = False,
     with_force: bool = False,
     with_all: bool = False,
+    with_resolve: bool = False,
 ) -> argparse.ArgumentParser:
     parser = subparsers.add_parser(name, help=help)
     parser.set_defaults(_valid_entities=entities)
@@ -638,6 +678,16 @@ def _add_lookup_parser(
             "--json",
             action="store_true",
             help="Print machine-readable JSON instead of text",
+        )
+    if with_resolve:
+        parser.add_argument(
+            "--resolve",
+            metavar="<os>/<arch>[#<constraint>...]",
+            type=parse_resolve_environment,
+            help=(
+                "Resolve the full dependency tree for this concrete runtime "
+                "environment (target info only)"
+            ),
         )
     _add_transport_flags(parser)
     return parser
@@ -784,6 +834,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             f"artifact storage path, or {_ENTITY_SPEC}"
         ),
         with_json=True,
+        with_resolve=True,
     )
 
     channel = subparsers.add_parser(
@@ -933,6 +984,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             except argparse.ArgumentTypeError as exc:
                 parser.error(str(exc))
             _validate_spec_for_entity(parser, entity, ns.spec)
+            if (
+                ns.command == "info"
+                and getattr(ns, "resolve", None) is not None
+                and entity != "target"
+            ):
+                parser.error("--resolve is only valid for target info")
     if ns.local:
         if ns.remote_path is None:
             parser.error("--remote-path is required when using --local")

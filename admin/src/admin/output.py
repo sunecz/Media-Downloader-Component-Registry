@@ -19,10 +19,12 @@ from admin.query import (
     ComponentInfo,
     ComponentListItem,
     ConstraintInfo,
+    DependencyInfo,
     InfoResult,
     ListResult,
     ReleaseInfo,
     ReleaseListItem,
+    ResolvedTreeItem,
     TargetInfo,
     TargetListItem,
 )
@@ -46,6 +48,16 @@ def _constraints_text(constraints: tuple[ConstraintInfo, ...]) -> str:
     if not constraints:
         return ""
     return " ".join(format_constraint_info(c) for c in constraints)
+
+
+def _dependency_text(dependency: DependencyInfo) -> list[str]:
+    return [f"  {dependency.spec}"]
+
+
+def _resolved_target_text(item: ResolvedTreeItem) -> str:
+    if item.target is not None:
+        return f"  {item.target.spec}"
+    return f"  {item.component}:unresolved"
 
 
 def render_text(result: ListResult | InfoResult) -> str:
@@ -85,7 +97,7 @@ def render_text(result: ListResult | InfoResult) -> str:
             )
         case TargetInfo():
             constraints = _constraints_text(result.constraints) or "(none)"
-            return (
+            lines = [
                 f"id: {result.id}\n"
                 f"component: {result.component}\n"
                 f"version: {result.version}\n"
@@ -93,7 +105,17 @@ def render_text(result: ListResult | InfoResult) -> str:
                 f"arch: {result.arch if result.arch is not None else "any"}\n"
                 f"constraints: {constraints}\n"
                 f"artifact_count: {result.artifact_count}"
-            )
+            ]
+            if result.dependencies:
+                lines.append("dependencies:")
+                for dependency in result.dependencies:
+                    lines.extend(_dependency_text(dependency))
+            else:
+                lines.append("dependencies: (none)")
+            if result.resolved_targets:
+                lines.append("resolved_targets:")
+                lines.extend(_resolved_target_text(item) for item in result.resolved_targets)
+            return "\n".join(lines)
         case ArtifactInfo():
             return (
                 f"id: {result.id}\n"

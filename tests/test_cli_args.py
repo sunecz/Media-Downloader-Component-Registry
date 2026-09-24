@@ -11,6 +11,7 @@ from cli.args import (
     EntityIdSpec,
     EntityKeySpec,
     RangeConstraintArg,
+    ResolveEnvironmentArg,
     StoragePathSpec,
     StrConstraintArg,
     _split_platform_pair,  # pyright: ignore[reportPrivateUsage]
@@ -225,6 +226,51 @@ def test_parse_args_info_target_and_artifact() -> None:
     path = "ffmpeg/7.1.1/windows-amd64/base/bin/ffmpeg.exe.gz"
     art = _parse_ok(["info", "artifact", path])
     assert art.spec == StoragePathSpec(path)
+
+
+def test_parse_args_info_target_resolve_environment() -> None:
+    ns = _parse_ok([
+        "info",
+        "target",
+        "app:1.4.0@windows/amd64",
+        "--resolve",
+        "windows/amd64#windows_version_major:=11",
+    ])
+    assert ns.resolve == ResolveEnvironmentArg(
+        "windows",
+        "amd64",
+        (
+            RangeConstraintArg("windows_version_major", 11, 11),
+        ),
+    )
+    assert build_info_config(ns)["resolve"] == {
+        "os": "windows",
+        "arch": "amd64",
+        "constraints": [
+            {
+                "type": "range",
+                "name": "windows_version_major",
+                "min": 11,
+                "max": 11,
+            },
+        ],
+    }
+
+
+def test_parse_args_rejects_invalid_info_resolve_environment() -> None:
+    assert "requires concrete <os>/<arch>" in _parse_err([
+        "info", "target", "app:1.4.0@windows/amd64", "--resolve", "windows",
+    ])
+    assert "exact '=value' clauses" in _parse_err([
+        "info",
+        "target",
+        "app:1.4.0@windows/amd64",
+        "--resolve",
+        "windows/amd64#windows_major:>=10",
+    ])
+    assert "--resolve is only valid for target info" in _parse_err([
+        "info", "release", "app:1.4.0", "--resolve", "windows/amd64",
+    ])
 
 
 def test_parse_args_rejects_wrong_segments_per_entity() -> None:
