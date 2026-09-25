@@ -1,5 +1,4 @@
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
 
 from sqlalchemy import Select, and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,6 +16,13 @@ from core.resolver import (
     QueryShape,
     resolve_artifacts_params,
     resolve_artifacts_query,
+)
+from core.conflicts import (
+    ConflictEdge,
+    ConflictTarget,
+    MinBound,
+    resolve_conflicts,
+    version_key,
 )
 from core.version import VersionInfo, format_version
 
@@ -51,250 +57,34 @@ def _dependency_message(prefix: str, names: Sequence[str]) -> str:
     return f"{prefix} {label}: {", ".join(unique)}"
 
 
-# Version key in database encoding, ordered like SQL `_candidate_tuple`.
-type _VersionKey = tuple[int, int, int, list[int], bool, list[str]]
-
-
-@dataclass(slots=True, frozen=True)
-class _Target:
-    component: str
-    version: str
-    key: _VersionKey
-
-
-@dataclass(slots=True)
-class _Edge:
-    """One dependency edge; `child` is None when it did not resolve."""
-    parent: int
-    component: str
-    child: int | None
-    min_bound: tuple[
-        int | None,
-        int | None,
-        int | None,
-        list[int] | None,
-        bool | None,
-        list[str] | None,
-    ]
-
-
-def _satisfies_min(key: _VersionKey, edge: _Edge) -> bool:
-    """Mirror of SQL `_version_gte_min`: a NULL bound field never decides."""
-    major, minor, patch, extra, stable, prerelease = key
-    b_major, b_minor, b_patch, b_extra, b_stable, b_prerelease = edge.min_bound
-
-    return key >= (
-        major if b_major is None else b_major,
-        minor if b_minor is None else b_minor,
-        patch if b_patch is None else b_patch,
-        extra if b_extra is None else b_extra,
-        stable if b_stable is None else b_stable,
-        prerelease if b_prerelease is None else b_prerelease,
-    )
-
-
-def _to_target(row: ArtifactRow) -> _Target | None:
-    """The row's target, or None for an unresolved edge."""
+def _conflict_target(row: ArtifactRow) -> ConflictTarget | None:
+    """The row's target for conflict resolution; None for an unresolved edge."""
     if (
-        row.version is None
-        or row.release_major is None
+        row.release_major is None
         or row.release_minor is None
         or row.release_patch is None
         or row.release_extra is None
     ):
         return None
 
-    return _Target(
-        component=row.component,
-        version=row.version,
-        key=(
+    return ConflictTarget(
+        row.component,
+        version_key(
             row.release_major,
             row.release_minor,
             row.release_patch,
             row.release_extra,
-            row.release_prerelease is None,
-            row.release_prerelease or [],
+            row.release_prerelease,
         ),
     )
 
 
-class _Tree:
-    """
-    The resolved tree, pruned in place as conflicts settle.
-
-    `refs` counts live incoming edges; a target at zero is removed with its
-    outgoing edges, so the tree stays reachable without re-walking it. An
-    edge is live while its parent is not `removed`.
-
-    `final` only grows: targets reachable from the root without passing a
-    conflict. A conflict is ready once all its live edges come from `final`.
-    """
-
-    def __init__(self, root: int, rows: Sequence[ArtifactRow]) -> None:
-        self.root = root
-        self.targets: dict[int, _Target] = {}
-        self.with_artifacts: set[int] = set()
-        self.out_edges: dict[int, list[_Edge]] = {}
-        self.in_edges: dict[str, list[_Edge]] = {}
-        self.refs: dict[int, int] = {root: 1}
-        self.removed: set[int] = set()
-        self.final: set[int] = set()
-
-        seen: set[tuple[object, ...]] = set()
-        for row in rows:
-            target = _to_target(row)
-            target_id = None
-
-            if target is not None and row.target_id is not None:
-                target_id = row.target_id
-                self.targets.setdefault(target_id, target)
-
-                if row.artifact is not None:
-                    self.with_artifacts.add(target_id)
-
-            if row.parent_target_id is None:
-                continue
-
-            edge = _Edge(
-                parent=row.parent_target_id,
-                component=row.component,
-                child=target_id,
-                min_bound=(
-                    row.min_major,
-                    row.min_minor,
-                    row.min_patch,
-                    row.min_extra,
-                    row.min_require_stable,
-                    row.min_prerelease,
-                ),
-            )
-
-            key = (edge.parent, edge.component, edge.child, repr(edge.min_bound))
-
-            if key in seen:
-                continue
-
-            seen.add(key)
-            self.out_edges.setdefault(edge.parent, []).append(edge)
-            self.in_edges.setdefault(edge.component, []).append(edge)
-
-            if edge.child is not None:
-                self.refs[edge.child] = self.refs.get(edge.child, 0) + 1
-
-    def edges_into(self, component: str) -> list[_Edge]:
-        """Live edges into `component` that resolved to a target."""
-        return [
-            e for e in self.in_edges.get(component, ())
-            if e.child is not None and e.parent not in self.removed
-        ]
-
-    def is_conflicting(self, component: str) -> bool:
-        return len({e.child for e in self.edges_into(component)}) > 1
-
-    def finalize(self, starts: Iterable[int], conflicting: set[str]) -> None:
-        """Mark `starts` final and walk down, stopping at conflicts."""
-        stack = [t for t in starts if t not in self.final]
-        self.final.update(stack)
-
-        while stack:
-            for edge in self.out_edges.get(stack.pop(), ()):
-                child = edge.child
-
-                if (
-                    child is not None
-                    and child not in self.final
-                    and self.targets[child].component not in conflicting
-                ):
-                    self.final.add(child)
-                    stack.append(child)
-
-    def settle(self, component: str) -> bool:
-        """
-        Point every edge into `component` at its lowest pick. False, with no
-        change, if that pick misses an edge's lower bound.
-        """
-        edges = self.edges_into(component)
-        winner = min(
-            (e.child for e in edges if e.child is not None),
-            key=lambda target_id: self.targets[target_id].key,
-        )
-
-        if not all(_satisfies_min(self.targets[winner].key, e) for e in edges):
-            return False
-
-        for edge in edges:
-            loser = edge.child
-
-            if loser is not None and loser != winner:
-                edge.child = winner
-                self.refs[winner] += 1
-                self._release(loser)
-
-        return True
-
-    def _release(self, target_id: int) -> None:
-        stack = [target_id]
-
-        while stack:
-            current = stack.pop()
-            self.refs[current] -= 1
-
-            if self.refs[current] > 0:
-                continue
-
-            self.removed.add(current)
-
-            for edge in self.out_edges.get(current, ()):
-                if edge.child is not None:
-                    stack.append(edge.child)
-
-    def sweep(self) -> bool:
-        """
-        Remove targets the root no longer reaches; True if any.
-
-        Catches cycles refcounting misses (P -> Q, Q -> P from different
-        paths). Such garbage never becomes final and can only block a
-        conflict, so this runs only when stuck.
-        """
-        reached = {self.root}
-        stack = [self.root]
-
-        while stack:
-            for edge in self.out_edges.get(stack.pop(), ()):
-                if edge.child is not None and edge.child not in reached:
-                    reached.add(edge.child)
-                    stack.append(edge.child)
-
-        dead = [
-            t for t in self.targets
-            if t not in reached and t not in self.removed
-        ]
-
-        self.removed.update(dead)
-
-        for target_id in dead:
-            for edge in self.out_edges.get(target_id, ()):
-                if edge.child in reached:
-                    self.refs[edge.child] -= 1
-
-        return bool(dead)
-
-
-def _settle_conflicts(
+def _resolve_conflicts(
     rows: Sequence[ArtifactRow],
 ) -> list[tuple[str, str, models.Artifact]]:
     """
-    Settle the tree to one version per component; return its (component,
-    version, artifact) triples in row order.
-
-    Each edge picks the newest release in its own range, so edges can
-    disagree. The best common version is then the lowest pick: it is within
-    every upper bound, so only lower bounds need checking. If it misses one,
-    the conflict is real.
-
-    Settling prunes the losers' subtrees, along with any conflicts and
-    unresolved edges in them, so conflicts settle top-down (see `_Tree`).
-    If none can settle, they are waiting on each other.
+    Resolve the tree's conflicts (see `core.conflicts`) and return its
+    (component, version, artifact) triples in row order.
     """
     root = next(
         (row.target_id for row in rows if row.parent_target_id is None),
@@ -304,52 +94,29 @@ def _settle_conflicts(
     if root is None:
         return []
 
-    tree = _Tree(root, rows)
+    targets = {
+        row.target_id: target
+        for row in rows
+        if row.target_id is not None and (target := _conflict_target(row))
+    }
+    edges = [
+        ConflictEdge(row.parent_target_id, row.component, row.target_id, MinBound.of(row))
+        for row in rows
+        if row.parent_target_id is not None
+    ]
+    resolution = resolve_conflicts(root, targets, edges)
 
-    conflicting: set[str] = {c for c in tree.in_edges if tree.is_conflicting(c)}
-    tree.finalize([tree.root], conflicting)
-
-    while conflicting:
-        ready = [
-            c for c in conflicting
-            if all(e.parent in tree.final for e in tree.edges_into(c))
-        ]
-
-        if ready:
-            unsatisfiable = [c for c in ready if not tree.settle(c)]
-
-            if unsatisfiable:
-                raise UnresolvableDependencyException(
-                    _dependency_message("Could not uniquely resolve", unsatisfiable),
-                )
-        elif not tree.sweep():
-            raise UnresolvableDependencyException(
-                _dependency_message("Could not uniquely resolve", list(conflicting)),
-            )
-
-        # Pruning only removes edges: conflicts vanish, never appear. A
-        # component no longer conflicting is final where a final target reaches it.
-        still = {c for c in conflicting if tree.is_conflicting(c)}
-        left = conflicting - still
-        conflicting = still
-
-        tree.finalize(
-            (
-                e.child for c in left for e in tree.edges_into(c)
-                if e.child is not None and e.parent in tree.final
-            ),
-            conflicting,
+    if resolution.conflicts:
+        raise UnresolvableDependencyException(
+            _dependency_message("Could not uniquely resolve", resolution.conflicts),
         )
 
+    # A picked target without artifacts cannot be installed either.
+    with_artifacts = {row.target_id for row in rows if row.artifact is not None}
     unresolved = [
-        edge.component
-        for target_id in tree.final
-        for edge in tree.out_edges.get(target_id, ())
-        if edge.child not in tree.with_artifacts
+        *resolution.unresolved,
+        *(targets[t].component for t in resolution.final if t not in with_artifacts),
     ]
-
-    if tree.root not in tree.with_artifacts:
-        unresolved.append(tree.targets[tree.root].component)
 
     if unresolved:
         raise UnresolvableDependencyException(
@@ -359,16 +126,12 @@ def _settle_conflicts(
     # Each artifact is on exactly one row (see `ArtifactRow`) and belongs to
     # the target, even if that row's edge was pruned.
     return [
-        (
-            tree.targets[row.target_id].component,
-            tree.targets[row.target_id].version,
-            row.artifact
-        )
+        (row.component, row.version, row.artifact)
         for row in rows
         if (
             row.artifact is not None
-            and row.target_id is not None
-            and row.target_id in tree.final
+            and row.version is not None
+            and row.target_id in resolution.final
         )
     ]
 
@@ -389,7 +152,7 @@ def _to_artifacts(
             encoded_size=artifact.encoded_size_bytes,
             executable=artifact.is_executable,
         )
-        for component, version, artifact in _settle_conflicts(rows)
+        for component, version, artifact in _resolve_conflicts(rows)
     ]
 
 

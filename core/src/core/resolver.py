@@ -20,7 +20,7 @@ Unresolved dependencies (NULL version and artifact) and conflicting
 dependencies are kept in the result so the caller can treat them as
 errors or not. A missing or incompatible root component yields no rows.
 Each row also carries the edge that reached its target, so the caller can
-settle conflicts without another query - see `ArtifactRow`.
+resolve conflicts without another query - see `ArtifactRow`.
 
 Best effort is made to keep the query fast. It uses a single SQL query with
 a recursive CTE, lateral joins, an anti-join, and subqueries to minimize
@@ -106,6 +106,24 @@ class ArtifactRow(NamedTuple):
 
 
 type ArtifactsSelect = Select[ArtifactRow]
+
+
+class TreeRow(NamedTuple):
+    """
+    One row of `resolve_target_tree_query`: an edge into a target, as in
+    `ArtifactRow` but without artifacts or versions. The root row has no
+    parent; `release_id` and `target_id` are NULL for an unresolved edge.
+    """
+    component_id: int
+    release_id: int | None
+    target_id: int | None
+    parent_target_id: int | None
+    min_major: int | None
+    min_minor: int | None
+    min_patch: int | None
+    min_extra: list[int] | None
+    min_require_stable: bool | None
+    min_prerelease: list[str] | None
 
 
 # Edge lower-bound columns carried into `ArtifactRow`, with the type the
@@ -894,7 +912,7 @@ def _resolve_artifacts_query_for_target(
 def resolve_target_tree_query(
     target_id: int,
     env: Env,
-) -> Select[tuple[int, int | None, int | None]]:
+) -> Select[TreeRow]:
     """Resolve a stored target and its full dependency tree for ``env``."""
     env_binds = _env_binds(_env_constraint_kinds(env))
     root_target = (
@@ -907,12 +925,7 @@ def resolve_target_tree_query(
         .where(Target.id == target_id)
         .subquery("root_target")
     )
-    resolved_unique = _resolve_target_tree(root_target, env_binds)
-    return select(
-        resolved_unique.c.component_id,
-        resolved_unique.c.release_id,
-        resolved_unique.c.target_id,
-    ).distinct()
+    return select(_resolve_target_tree(root_target, env_binds))
 
 
 def resolve_target_tree_params(env: Env) -> dict[str, Any]:

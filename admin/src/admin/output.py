@@ -55,9 +55,15 @@ def _dependency_text(dependency: DependencyInfo) -> list[str]:
 
 
 def _resolved_target_text(item: ResolvedTreeItem) -> str:
-    if item.target is not None:
-        return f"  {item.target.spec}"
-    return f"  {item.component}:unresolved"
+    text = (
+        f"  {item.target.spec}" if item.target is not None
+        else f"  {item.component}:unresolved"
+    )
+    if item.picked:
+        return f"{text} (picked)"
+    if item.conflict:
+        return f"{text} (conflict)"
+    return text
 
 
 def render_text(result: ListResult | InfoResult) -> str:

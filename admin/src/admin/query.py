@@ -16,8 +16,17 @@ from core.models import (
 from core.parser import DatabaseVersionInfo, from_db_version
 from core.resolver import (
     Env,
+    TreeRow,
     resolve_target_tree_params,
     resolve_target_tree_query,
+)
+from core.conflicts import (
+    ConflictEdge,
+    ConflictResolution,
+    ConflictTarget,
+    MinBound,
+    resolve_conflicts,
+    version_key,
 )
 from core.version import format_version
 from admin.format import (
@@ -101,6 +110,10 @@ class ResolvedTreeItem:
     component_id: int
     component: str
     target: ResolvedTargetInfo | None
+    picked: bool
+    """The version conflict resolution picked, i.e. the one the API serves."""
+    conflict: bool
+    """The component's version conflict could not be resolved."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,7 +152,6 @@ type ListResult = (
     | list[ArtifactListItem]
 )
 type InfoResult = ComponentInfo | ReleaseInfo | TargetInfo | ArtifactInfo
-type ResolvedRow = tuple[int, int | None, int | None]
 
 
 def _require_active_transaction(session: Session) -> None:
@@ -314,23 +326,31 @@ def _resolved_tree_rows(
     session: Session,
     target_id: int,
     env: Env | None,
-) -> list[ResolvedRow]:
+) -> list[TreeRow]:
     if env is None:
         return []
-    return list(session.execute(
-        resolve_target_tree_query(target_id, env),
-        resolve_target_tree_params(env),
-    ).tuples())
+    return [
+        TreeRow(*row)
+        for row in session.execute(
+            resolve_target_tree_query(target_id, env),
+            resolve_target_tree_params(env),
+        ).tuples()
+    ]
 
 
 def _resolved_tree_items(
     session: Session,
-    rows: list[ResolvedRow],
+    rows: list[TreeRow],
 ) -> tuple[ResolvedTreeItem, ...]:
-    target_ids = {target_id for _, _,
-                  target_id in rows if target_id is not None}
-    target_info = {
-        target.id: _target_info(session, target)
+    root = next(
+        (row.target_id for row in rows if row.parent_target_id is None), None,
+    )
+    if root is None:
+        return ()
+
+    target_ids = {row.target_id for row in rows if row.target_id is not None}
+    targets = {
+        target.id: target
         for target in session.scalars(
             select(Target)
             .where(Target.id.in_(target_ids))
@@ -340,29 +360,76 @@ def _resolved_tree_items(
             )
         ).unique()
     } if target_ids else {}
+    target_info = {
+        target_id: _target_info(session, target)
+        for target_id, target in targets.items()
+    }
     component_names = _component_names(
-        session, {component_id for component_id, _, _ in rows}
+        session, {row.component_id for row in rows}
     )
+    resolution = _resolve_tree_conflicts(root, rows, targets, component_names)
 
+    # One item per (component, release, target); the edges only feed
+    # conflict resolution.
+    unique = {
+        (row.component_id, row.release_id, row.target_id): row for row in rows
+    }
     return tuple(
         ResolvedTreeItem(
-            component_id=component_id,
-            component=component_names[component_id],
+            component_id=row.component_id,
+            component=component_names[row.component_id],
             target=(
-                target_info.get(target_id)
-                if target_id is not None else None
+                target_info.get(row.target_id)
+                if row.target_id is not None else None
             ),
+            picked=row.target_id is not None and row.target_id in resolution.final,
+            conflict=component_names[row.component_id] in resolution.conflicts,
         )
-        for component_id, _, target_id in sorted(
-            rows,
+        for row in sorted(
+            unique.values(),
             key=lambda row: (
-                component_names[row[0]],
-                row[1] is None,
-                row[1],
-                row[2] is None,
-                row[2],
+                component_names[row.component_id],
+                row.release_id is None,
+                row.release_id,
+                row.target_id is None,
+                row.target_id,
             ),
         )
+    )
+
+
+def _resolve_tree_conflicts(
+    root: int,
+    rows: list[TreeRow],
+    targets: dict[int, Target],
+    component_names: dict[int, str],
+) -> ConflictResolution:
+    """Resolve conflicts the way the API does (see `core.conflicts`)."""
+    return resolve_conflicts(
+        root,
+        {
+            target_id: ConflictTarget(
+                target.release.component.name,
+                version_key(
+                    target.release.major,
+                    target.release.minor,
+                    target.release.patch,
+                    target.release.extra,
+                    target.release.prerelease,
+                ),
+            )
+            for target_id, target in targets.items()
+        },
+        (
+            ConflictEdge(
+                row.parent_target_id,
+                component_names[row.component_id],
+                row.target_id,
+                MinBound.of(row),
+            )
+            for row in rows
+            if row.parent_target_id is not None
+        ),
     )
 
 

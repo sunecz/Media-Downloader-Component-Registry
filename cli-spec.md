@@ -258,7 +258,11 @@ cr info target app:1.4.0@windows/amd64 \
 
 The target's dependency declarations are always shown. With `--resolve`, the
 output also lists every resolved target in the recursive dependency tree,
-including unresolved nodes and conflicting target selections.
+including unresolved nodes and conflicting target selections. Conflicts are
+resolved the way the API resolves them: the versions it would serve are
+marked `(picked)`, and versions of a component whose conflict cannot be
+resolved are marked `(conflict)`. With `--json`, each entry carries `picked` and `conflict`
+booleans.
 
 ## `channel`
 

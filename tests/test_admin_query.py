@@ -305,9 +305,86 @@ def test_info_target_resolves_full_dependency_tree(db_session: Session) -> None:
     text = render_text(info)
     assert "dependencies:\n  lib:any@any/any" in text
     assert "resolved_targets:" in text
-    assert "  lib:2.0.0@linux/amd64#windows_version_major:=11" in text
-    assert "  plugin:1.0.0@linux/amd64" in text
-    assert "  unavailable:unresolved" in text
+    assert "  lib:2.0.0@linux/amd64#windows_version_major:=11 (picked)" in text
+    assert "  plugin:1.0.0@linux/amd64 (picked)" in text
+    assert "  unavailable:unresolved\n" in f"{text}\n"
+
+
+def _info_tree(session: Session, target_id: int) -> tuple[TargetInfo, str]:
+    info = run_info(
+        session,
+        _cmd(
+            InfoCommand,
+            "target",
+            id=target_id,
+            resolve={"os": "linux", "arch": "amd64", "constraints": []},
+        ),
+    )
+    assert isinstance(info, TargetInfo)
+    return info, render_text(info)
+
+
+def _tree_lines(text: str) -> list[str]:
+    return text.split("resolved_targets:\n", 1)[1].splitlines()
+
+
+def test_info_target_marks_the_settled_version_picked(db_session: Session) -> None:
+    # app -> plugin (newest, 2.0.0), app -> lib -> plugin <=1.0.0. Settling
+    # picks plugin 1.0.0; 2.0.0 and its dependency codec stay listed unpicked.
+    app = make_component(db_session, "app")
+    root = make_target(db_session, make_release(db_session, app, 1, 0, 0), "linux", "amd64")
+    lib = make_component(db_session, "lib")
+    lib_target = make_target(db_session, make_release(db_session, lib, 1, 0, 0), None, None)
+    plugin = make_component(db_session, "plugin")
+    old = make_target(db_session, make_release(db_session, plugin, 1, 0, 0), None, None)
+    new = make_target(db_session, make_release(db_session, plugin, 2, 0, 0), None, None)
+    codec = make_component(db_session, "codec")
+    make_target(db_session, make_release(db_session, codec, 1, 0, 0), None, None)
+    make_dependency(db_session, root, plugin)
+    make_dependency(db_session, root, lib)
+    make_dependency(db_session, lib_target, plugin, max_major=1)
+    make_dependency(db_session, new, codec)
+
+    info, text = _info_tree(db_session, root.id)
+
+    picked = {
+        item.target.id: item.picked
+        for item in info.resolved_targets if item.target is not None
+    }
+    assert picked[old.id] is True
+    assert picked[new.id] is False
+    assert not any(item.conflict for item in info.resolved_targets)
+    assert _tree_lines(text) == [
+        "  app:1.0.0@linux/amd64 (picked)",
+        "  codec:1.0.0@any/any",
+        "  lib:1.0.0@any/any (picked)",
+        "  plugin:1.0.0@any/any (picked)",
+        "  plugin:2.0.0@any/any",
+    ]
+    assert json.loads(render_json(info))["resolved_targets"][0]["picked"] is True
+
+
+def test_info_target_marks_unsettleable_versions_conflict(db_session: Session) -> None:
+    # app -> plugin >=2.0.0 and app -> lib -> plugin <=1.0.0: no version fits.
+    app = make_component(db_session, "app")
+    root = make_target(db_session, make_release(db_session, app, 1, 0, 0), "linux", "amd64")
+    lib = make_component(db_session, "lib")
+    lib_target = make_target(db_session, make_release(db_session, lib, 1, 0, 0), None, None)
+    plugin = make_component(db_session, "plugin")
+    make_target(db_session, make_release(db_session, plugin, 1, 0, 0), None, None)
+    make_target(db_session, make_release(db_session, plugin, 2, 0, 0), None, None)
+    make_dependency(db_session, root, plugin, min_major=2)
+    make_dependency(db_session, root, lib)
+    make_dependency(db_session, lib_target, plugin, max_major=1)
+
+    _, text = _info_tree(db_session, root.id)
+
+    assert _tree_lines(text) == [
+        "  app:1.0.0@linux/amd64 (picked)",
+        "  lib:1.0.0@any/any (picked)",
+        "  plugin:1.0.0@any/any (conflict)",
+        "  plugin:2.0.0@any/any (conflict)",
+    ]
 
 
 def test_info_artifact(db_session: Session) -> None:
