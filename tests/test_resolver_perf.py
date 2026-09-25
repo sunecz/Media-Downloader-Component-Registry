@@ -34,14 +34,15 @@ import statistics
 import time
 
 import pytest
-from sqlalchemy import Select, text
+from sqlalchemy import text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from core.models import Artifact, Component
+from core.models import Component
 from core.parser import DatabaseVersionInfo
 from core.resolver import (
+    ArtifactsSelect,
     Env,
     QueryShape,
     resolve_artifacts_params,
@@ -197,7 +198,7 @@ def _shared_component(session: Session, backlog: PerfBacklog) -> Component:
 
 def _plan_shape(
     session: Session,
-    stmt: Select[tuple[str, str, Artifact]],
+    stmt: ArtifactsSelect,
     params: dict[str, object],
 ) -> dict[str, object]:
     """
@@ -343,7 +344,7 @@ def _assert_resolved(
     the wrong release, would still pass the timing/plan-shape checks -
     those only verify HOW the answer was found, not WHICH one.
     """
-    versions = [version for name, version, _ in rows if name == component_name]
+    versions = [row.version for row in rows if row.component == component_name]
     assert versions == [expected_version], (
         f"expected {component_name!r} to resolve to {expected_version!r}, "
         f"got {versions!r} (full result: {rows!r})"

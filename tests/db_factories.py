@@ -3,7 +3,6 @@
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
-from sqlalchemy import Select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.expression import ClauseElement
@@ -21,13 +20,15 @@ from core.models import (
 )
 from core.parser import DatabaseVersionInfo
 from core.resolver import (
+    ArtifactRow,
+    ArtifactsSelect,
     Env,
     QueryShape,
     resolve_artifacts_params,
     resolve_artifacts_query,
 )
 
-type ResolveRow = tuple[str, str | None, Artifact | None]
+type ResolveRow = ArtifactRow
 type PlanNode = dict[str, Any]
 
 
@@ -241,10 +242,10 @@ def make_artifact(
     return artifact
 
 
-_ARTIFACTS_QUERIES: dict[QueryShape, Select[tuple[str, str, Artifact]]] = {}
+_ARTIFACTS_QUERIES: dict[QueryShape, ArtifactsSelect] = {}
 
 
-def _artifacts_query(shape: QueryShape) -> Select[tuple[str, str, Artifact]]:
+def _artifacts_query(shape: QueryShape) -> ArtifactsSelect:
     """
     Mirror of the API's per-shape statement map.
 
@@ -275,9 +276,10 @@ def resolve(
         min_version=min_version,
         max_version=max_version,
     )
-    return cast(
-        list[ResolveRow], list(session.execute(stmt, params).tuples().all())
-    )
+    return [
+        ArtifactRow(*row)
+        for row in session.execute(stmt, params).tuples().all()
+    ]
 
 
 def explain_plan(

@@ -6,6 +6,7 @@ from sqlalchemy import Select, literal, select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
 
+from api.services.resolver import _to_artifacts  # pyright: ignore[reportPrivateUsage]
 from core.models import Component, Release, Target
 from core.parser import DatabaseVersionInfo
 from core.resolver import (
@@ -406,7 +407,7 @@ def test_matching_scoped_dependency_still_reports_unresolved_target(
 
     windows = Env(os="windows", arch="amd64", constraints={})
     rows = resolve(db_session, "app", windows)
-    assert ("lib", None, None) in rows
+    assert ("lib", None, None) in [row[:3] for row in rows]
 
 
 def test_dependency_constraints_select_independent_version_ranges(
@@ -527,9 +528,60 @@ def test_diamond_dependency_resolves_shared_component_once(
     make_dependency(db_session, app_target, c)
 
     rows = resolve(db_session, "app", LINUX)
-    names = [r[0] for r in rows]
-    assert names.count("d") == 1
-    assert set(names) == {"app", "b", "c", "d"}
+    d_rows = [r for r in rows if r.component == "d"]
+    # One row per incoming edge, all naming the same target.
+    assert {r.parent_target_id for r in d_rows} == {b_target.id, c_target.id}
+    assert {r.target_id for r in d_rows} == {d_target.id}
+    # Its artifact rides on one of the edges only.
+    assert [r.artifact.storage_path for r in d_rows if r.artifact is not None] == [
+        "d-1.0.0"
+    ]
+    assert {r.component for r in rows} == {"app", "b", "c", "d"}
+
+
+def test_diamond_conflict_settles_per_root_version(db_session: Session) -> None:
+    # application 0.2.9 -> plugin.A <=0.1.0, plugin.B >=0.1.0
+    # application 0.2.10 -> plugin.A, plugin.B >=0.1.0
+    # plugin.B 0.1.0 -> plugin.A >=0.1.0
+    plugin_a, _ = _lib_with_releases(
+        db_session, [(0, 1, 0), (0, 1, 1)], lib_name="plugin.A",
+    )
+    plugin_b = make_component(db_session, "plugin.B")
+    b_target = make_target(
+        db_session, make_release(db_session, plugin_b, 0, 1, 0),
+        os="linux", arch="amd64",
+    )
+    make_artifact(db_session, b_target, "plugin.B-0.1.0")
+    make_dependency(
+        db_session, b_target, plugin_a, min_major=0, min_minor=1, min_patch=0,
+    )
+
+    app = make_component(db_session, "application")
+    for patch, a_bounds in (
+        (9, {"max_major": 0, "max_minor": 1, "max_patch": 0}),
+        (10, {}),
+    ):
+        target = make_target(
+            db_session, make_release(db_session, app, 0, 2, patch),
+            os="linux", arch="amd64",
+        )
+        make_artifact(db_session, target, f"application-0.2.{patch}")
+        make_dependency(db_session, target, plugin_a, **a_bounds)
+        make_dependency(
+            db_session, target, plugin_b, min_major=0, min_minor=1, min_patch=0,
+        )
+
+    def settled(patch: int) -> dict[str, str]:
+        pin = _bound(0, 2, patch)
+        rows = resolve(db_session, "application", LINUX, pin, pin)
+        return {a.component: a.version for a in _to_artifacts(rows, "https://cdn")}
+
+    assert settled(9) == {
+        "application": "0.2.9", "plugin.A": "0.1.0", "plugin.B": "0.1.0",
+    }
+    assert settled(10) == {
+        "application": "0.2.10", "plugin.A": "0.1.1", "plugin.B": "0.1.0",
+    }
 
 
 def test_no_version_path_considers_all_releases(db_session: Session) -> None:

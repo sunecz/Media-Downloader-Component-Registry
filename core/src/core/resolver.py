@@ -19,6 +19,8 @@ constraints do not match are pruned before traversal.
 Unresolved dependencies (NULL version and artifact) and conflicting
 dependencies are kept in the result so the caller can treat them as
 errors or not. A missing or incompatible root component yields no rows.
+Each row also carries the edge that reached its target, so the caller can
+settle conflicts without another query - see `ArtifactRow`.
 
 Best effort is made to keep the query fast. It uses a single SQL query with
 a recursive CTE, lateral joins, an anti-join, and subqueries to minimize
@@ -33,9 +35,10 @@ expected to keep one statement per shape - this module holds no cache.
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, Self
+from typing import Any, Literal, NamedTuple, Self
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Integer,
     Text,
@@ -43,9 +46,11 @@ from sqlalchemy import (
     and_,
     any_,
     bindparam,
+    cast,
     func,
     literal,
     not_,
+    null,
     or_,
     select,
     tuple_,
@@ -67,6 +72,52 @@ from core.models import (
     TargetDependencyConstraint,
 )
 from core.parser import DatabaseVersionInfo
+
+
+class ArtifactRow(NamedTuple):
+    """
+    One row of `resolve_artifacts_query`: an edge into a resolved target,
+    with one of the target's artifacts.
+
+    A target appears once per incoming edge. Its artifacts ride on one edge
+    only; the others have a NULL `artifact`. The root row has no parent or
+    bound. `release_*` is the target's version in database encoding; it,
+    `version` and `target_id` are NULL for an unresolved edge.
+
+    Only the lower bound is carried: a version at or below an edge's pick
+    is always within its upper bound.
+    """
+    component: str
+    version: str | None
+    artifact: Artifact | None
+    target_id: int | None
+    parent_target_id: int | None
+    release_major: int | None
+    release_minor: int | None
+    release_patch: int | None
+    release_extra: list[int] | None
+    release_prerelease: list[str] | None
+    min_major: int | None
+    min_minor: int | None
+    min_patch: int | None
+    min_extra: list[int] | None
+    min_require_stable: bool | None
+    min_prerelease: list[str] | None
+
+
+type ArtifactsSelect = Select[ArtifactRow]
+
+
+# Edge lower-bound columns carried into `ArtifactRow`, with the type the
+# root's NULL bound is cast to.
+_MIN_BOUND_COLUMNS: tuple[tuple[str, Any], ...] = (
+    ("min_major", Integer()),
+    ("min_minor", Integer()),
+    ("min_patch", Integer()),
+    ("min_extra", ARRAY(Integer())),
+    ("min_require_stable", Boolean()),
+    ("min_prerelease", ARRAY(Text())),
+)
 
 
 @dataclass(slots=True, frozen=True)
@@ -718,7 +769,9 @@ def _resolve_target_tree(
     env: _EnvBinds,
 ) -> Subquery:
     """
-    Walk the root target's dependency tree and return unique target identities.
+    Walk the root target's dependency tree and return its unique edges:
+    (component, release, target, parent target, lower bound). The root has
+    a NULL parent and bound.
 
     Unresolved and conflicting dependencies are kept as separate rows.
     """
@@ -730,6 +783,12 @@ def _resolve_target_tree(
             root_target.c.component_id,
             root_target.c.release_id,
             root_target.c.target_id,
+            # Typed NULLs: this term fixes the CTE's column types.
+            cast(null(), BigInteger()).label("parent_target_id"),
+            *(
+                cast(null(), type_).label(name)
+                for name, type_ in _MIN_BOUND_COLUMNS
+            ),
             pg_array([root_target.c.component_id]).label("path"),
         )
         .cte("resolved", recursive=True)
@@ -747,6 +806,8 @@ def _resolve_target_tree(
             d.component_id,
             dep_target.c.release_id,
             dep_target.c.target_id,
+            resolved.c.target_id,
+            *(getattr(d, name) for name, _ in _MIN_BOUND_COLUMNS),
             resolved.c.path.op("||")(d.component_id),
         )
         # Anchor the FROM at the recursive table explicitly; otherwise
@@ -763,15 +824,16 @@ def _resolve_target_tree(
 
     resolved = resolved.union_all(recursive)
 
-    # The path only prevents cycles. DISTINCT then collapses exact duplicates
-    # (same component, release, and target) from diamond graphs. Conflicting
-    # versions/targets and unresolved dependencies are kept so the caller can
-    # decide whether they are errors.
+    # The path only prevents cycles. DISTINCT collapses an edge repeated
+    # because its parent was reached over several paths. Distinct edges,
+    # conflicts and unresolved dependencies stay, for the caller to judge.
     resolved_unique = (
         select(
             resolved.c.component_id,
             resolved.c.release_id,
             resolved.c.target_id,
+            resolved.c.parent_target_id,
+            *(resolved.c[name] for name, _ in _MIN_BOUND_COLUMNS),
         )
         .distinct()
         .subquery("resolved_unique")
@@ -783,7 +845,7 @@ def _resolve_target_tree(
 def _resolve_artifacts_query_for_target(
     root_target: LateralFromClause,
     env: _EnvBinds,
-) -> Select[tuple[str, str, Artifact]]:
+) -> ArtifactsSelect:
     """Walk a root target's dependency tree and select its artifacts."""
     comp = Component
     r = Release
@@ -791,16 +853,40 @@ def _resolve_artifacts_query_for_target(
 
     resolved_unique = _resolve_target_tree(root_target, env)
 
+    # Join a target's artifacts onto one incoming edge only, so they are
+    # not repeated per edge.
+    ranked = (
+        select(
+            resolved_unique,
+            func.row_number()
+            .over(
+                partition_by=resolved_unique.c.target_id,
+                order_by=resolved_unique.c.parent_target_id.asc().nulls_first(),
+            )
+            .label("edge_rank"),
+        )
+        .subquery("resolved_ranked")
+    )
+    ru = ranked.c
+
     return (
         select(
             comp.name.label("component"),
             r.original.label("version"),
             a,
+            ru.target_id,
+            ru.parent_target_id,
+            r.major.label("release_major"),
+            r.minor.label("release_minor"),
+            r.patch.label("release_patch"),
+            r.extra.label("release_extra"),
+            r.prerelease.label("release_prerelease"),
+            *(ru[name] for name, _ in _MIN_BOUND_COLUMNS),
         )
-        .select_from(resolved_unique)
-        .join(comp, comp.id == resolved_unique.c.component_id)
-        .outerjoin(r, r.id == resolved_unique.c.release_id)
-        .outerjoin(a, a.target_id == resolved_unique.c.target_id)
+        .select_from(ranked)
+        .join(comp, comp.id == ru.component_id)
+        .outerjoin(r, r.id == ru.release_id)
+        .outerjoin(a, and_(a.target_id == ru.target_id, ru.edge_rank == 1))
         .order_by(comp.name, a.storage_path)
     )
 
@@ -826,7 +912,7 @@ def resolve_target_tree_query(
         resolved_unique.c.component_id,
         resolved_unique.c.release_id,
         resolved_unique.c.target_id,
-    )
+    ).distinct()
 
 
 def resolve_target_tree_params(env: Env) -> dict[str, Any]:
@@ -905,10 +991,10 @@ class QueryShape:
 
 def resolve_artifacts_query(
     shape: QueryShape,
-) -> Select[tuple[str, str, Artifact]]:
+) -> ArtifactsSelect:
     """
     Build the statement for one query shape, resolving a component and its
-    dependencies to rows of (component name, version, artifact). Execute it
+    dependencies to `ArtifactRow`s, one per artifact and incoming edge. Execute it
     with `resolve_artifacts_params` for the same request, as
     `session.execute(statement, parameters)`.
 
