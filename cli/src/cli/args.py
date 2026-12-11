@@ -3,8 +3,9 @@ Argument parsing for the Component Registry CLI.
 """
 
 import argparse
+from collections.abc import Callable
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 from argparse import _SubParsersAction  # type: ignore[reportPrivateImportUsage] # noqa: E501
 
 
@@ -600,21 +601,39 @@ def parse_dependency(value: str) -> DependencyArg:
     )
 
 
-def _add_transport_flags(parser: argparse.ArgumentParser) -> None:
+def parse_dependency_key(value: str) -> ExactDependencyArg:
+    """Parse an edge identity for `unset`; version clauses are rejected."""
+    dep = parse_dependency(value)
+    if not isinstance(dep, ExactDependencyArg) or dep.version is not None:
+        raise argparse.ArgumentTypeError(
+            f"dependency key must not carry version clauses in {value!r}; "
+            "use [<os>[/<arch>]@]<component>[#<constraint>...]"
+        )
+    return dep
+
+
+def _add_transport_flags(
+    parser: argparse.ArgumentParser,
+    *,
+    inherit: bool = False,
+) -> None:
+    """Add the shared transport flags; `inherit` keeps a parent parser's values."""
+    unset: Any = argparse.SUPPRESS if inherit else None
     parser.add_argument(
         "--server",
-        default=None,
+        default=unset,
         metavar="<server-name>",
         help="Server alias from config (ignored with --local)",
     )
     parser.add_argument(
         "--local",
         action="store_true",
+        default=argparse.SUPPRESS if inherit else False,
         help="Run the admin entrypoint on this machine (no SSH)",
     )
     parser.add_argument(
         "--remote-path",
-        default=None,
+        default=unset,
         type=Path,
         metavar="<path>",
         help="Filesystem path to admin entrypoint.sh (required with --local)",
@@ -623,6 +642,7 @@ def _add_transport_flags(parser: argparse.ArgumentParser) -> None:
         "-q",
         "--quiet",
         action="store_true",
+        default=argparse.SUPPRESS if inherit else False,
         help="Suppress progress output (CLI sending lines and admin stderr)",
     )
 
@@ -691,6 +711,51 @@ def _add_lookup_parser(
         )
     _add_transport_flags(parser)
     return parser
+
+
+def _resolve_entity_tokens(
+    parser: argparse.ArgumentParser,
+    ns: argparse.Namespace,
+    label: str,
+    valid_entities: tuple[str, ...],
+) -> None:
+    """Resolve `ns.tokens` into `ns.entity`, `ns.spec_text` and `ns.spec`."""
+    tokens: list[str] = ns.tokens
+    if len(tokens) > 2:
+        parser.error(f"{label}: too many arguments")
+    if len(tokens) == 1:
+        entity = _infer_entity(tokens[0])
+        if entity is None:
+            parser.error(
+                f"cannot infer entity kind for {tokens[0]!r}; "
+                f"specify it explicitly, e.g. "
+                f"`{label} component {tokens[0]}`"
+            )
+        if entity not in valid_entities:
+            parser.error(
+                f"{label} does not support entity {entity!r} "
+                f"(inferred from {tokens[0]!r}); "
+                f"valid: {', '.join(valid_entities)}"
+            )
+        raw_spec = tokens[0]
+    else:
+        entity, raw_spec = tokens
+        if entity not in valid_entities:
+            parser.error(
+                f"invalid entity choice: {entity!r} "
+                f"(choose from {', '.join(valid_entities)})"
+            )
+
+    ns.entity = entity
+    ns.spec_text = raw_spec
+    try:
+        if label == "info" and entity == "artifact":
+            ns.spec = parse_artifact_spec(raw_spec)
+        else:
+            ns.spec = parse_entity_spec(raw_spec)
+    except argparse.ArgumentTypeError as exc:
+        parser.error(str(exc))
+    _validate_spec_for_entity(parser, entity, ns.spec)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -920,6 +985,104 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip the interactive confirmation prompt",
     )
 
+    dependency = subparsers.add_parser(
+        "dependency",
+        help=(
+            "Change the declared dependencies of already-uploaded "
+            "targets, releases or components"
+        ),
+    )
+    _add_transport_flags(dependency)
+    dependency_subparsers = dependency.add_subparsers(
+        dest="dependency_action", required=True
+    )
+
+    def add_dependency_action(
+        name: str,
+        *,
+        help: str,
+        dependency_type: Callable[[str], ExactDependencyArg | DependencyArg],
+        dependency_metavar: str,
+        dependency_help: str,
+    ) -> argparse.ArgumentParser:
+        action = dependency_subparsers.add_parser(name, help=help)
+        action.add_argument(
+            "tokens",
+            nargs="+",
+            metavar="<entity> <spec> | <spec>",
+            help=(
+                f"<entity> <spec>, or just <spec> when its shape (id aside) "
+                f"unambiguously implies the entity kind. A release spec "
+                f"addresses every target of that release, a component spec "
+                f"every target of every release. spec is a numeric id or "
+                f"{_ENTITY_SPEC}"
+            ),
+        )
+        action.add_argument(
+            "--dependency",
+            action="append",
+            required=True,
+            default=[],
+            metavar=dependency_metavar,
+            type=dependency_type,
+            help=dependency_help,
+        )
+        action.add_argument(
+            "-y",
+            "--yes",
+            action="store_true",
+            help=(
+                "Skip the interactive confirmation prompt shown when "
+                "editing every target of a release or component"
+            ),
+        )
+        action.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Show what would change without writing anything",
+        )
+        action.add_argument(
+            "--json",
+            action="store_true",
+            help="Print machine-readable JSON instead of text",
+        )
+        _add_transport_flags(action, inherit=True)
+        return action
+
+    dependency_set = add_dependency_action(
+        "set",
+        help=(
+            "Replace (or add) dependency edges; the given clauses become "
+            "the stored bounds exactly"
+        ),
+        dependency_type=parse_dependency,
+        dependency_metavar=_DEPENDENCY_FORMS,
+        dependency_help=(
+            "Dependency edge (repeatable), same syntax as `upload "
+            "--dependency`. An existing edge with the same component, "
+            "scope and #constraints is replaced as a whole: omitted bounds "
+            "become unbounded. Without a matching edge one is added."
+        ),
+    )
+    dependency_set.add_argument(
+        "--no-add",
+        action="store_true",
+        help=(
+            "Only replace existing edges; targets without a matching edge "
+            "are skipped instead of gaining a new one"
+        ),
+    )
+    add_dependency_action(
+        "unset",
+        help="Remove dependency edges",
+        dependency_type=parse_dependency_key,
+        dependency_metavar="[<os>[/<arch>]@]<component>[#<constraint>...]",
+        dependency_help=(
+            "Identity of the edge to remove (repeatable): component, "
+            "optional platform scope and #constraints; no version clauses."
+        ),
+    )
+
     ns = parser.parse_args(argv)
     if ns.command in {"delete", "list", "info"}:
         tokens: list[str] = ns.tokens
@@ -943,53 +1106,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             ns.spec = None
             ns.spec_text = None
         else:
-            if len(tokens) > 2:
-                parser.error(f"{ns.command}: too many arguments")
-            if len(tokens) == 1:
-                entity = _infer_entity(tokens[0])
-                if entity is None:
-                    parser.error(
-                        f"cannot infer entity kind for {tokens[0]!r}; "
-                        f"specify it explicitly, e.g. "
-                        f"`{ns.command} component {tokens[0]}`"
-                    )
-                if entity not in valid_entities:
-                    parser.error(
-                        f"{ns.command} does not support entity {entity!r} "
-                        f"(inferred from {tokens[0]!r}); "
-                        f"valid: {', '.join(valid_entities)}"
-                    )
-                raw_spec = tokens[0]
-            else:
-                entity, raw_spec = tokens
-                if entity not in valid_entities:
-                    parser.error(
-                        f"invalid entity choice: {entity!r} "
-                        f"(choose from {', '.join(valid_entities)})"
-                    )
-
-            ns.entity = entity
+            _resolve_entity_tokens(parser, ns, ns.command, valid_entities)
             if (
                 ns.command == "delete"
                 and ns.force
-                and entity != "component"
+                and ns.entity != "component"
             ):
                 parser.error("--force is only valid when deleting a component")
-            ns.spec_text = raw_spec
-            try:
-                if ns.command == "info" and entity == "artifact":
-                    ns.spec = parse_artifact_spec(raw_spec)
-                else:
-                    ns.spec = parse_entity_spec(raw_spec)
-            except argparse.ArgumentTypeError as exc:
-                parser.error(str(exc))
-            _validate_spec_for_entity(parser, entity, ns.spec)
             if (
                 ns.command == "info"
                 and getattr(ns, "resolve", None) is not None
-                and entity != "target"
+                and ns.entity != "target"
             ):
                 parser.error("--resolve is only valid for target info")
+    elif ns.command == "dependency":
+        _resolve_entity_tokens(
+            parser,
+            ns,
+            f"dependency {ns.dependency_action}",
+            _HIERARCHY_ENTITIES,
+        )
     if ns.local:
         if ns.remote_path is None:
             parser.error("--remote-path is required when using --local")

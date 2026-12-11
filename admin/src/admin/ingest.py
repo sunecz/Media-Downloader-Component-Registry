@@ -301,11 +301,11 @@ def _bound_columns(
     }
 
 
-def _insert_dependency(
+def insert_dependency(
     session: Session,
     target_id: int,
     dep: DependencyConfig,
-) -> None:
+) -> TargetDependency:
     """
     Resolve `dep`'s component and insert a `TargetDependency` row.
 
@@ -368,6 +368,8 @@ def _insert_dependency(
 
     for constraint in dep.constraints:
         _insert_dependency_constraint(session, db_dependency.id, constraint)
+
+    return db_dependency
 
 
 # ---------------------------------------------------------------------------
@@ -479,7 +481,7 @@ def _ingest_impl(
 
     # 6. Insert dependencies.
     for dep in cmd.dependencies:
-        _insert_dependency(session, target.id, dep)
+        insert_dependency(session, target.id, dep)
 
     # 7. Insert artifacts.
     for artifact in staged:

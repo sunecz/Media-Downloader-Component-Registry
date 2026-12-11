@@ -231,7 +231,7 @@ def _compact_target(
     )
 
 
-def _dependency_spec(dependency: TargetDependency, component: str) -> str:
+def dependency_spec(dependency: TargetDependency, component: str) -> str:
     constraints = sorted(dependency.constraints, key=lambda item: item.kind)
     constraint_text = "".join(
         f"#{format_constraint_fields(
@@ -591,7 +591,7 @@ def info_target(session: Session, cmd: InfoCommand) -> TargetInfo:
                 id=dependency.id,
                 component_id=dependency.component_id,
                 component=component_names[dependency.component_id],
-                spec=_dependency_spec(
+                spec=dependency_spec(
                     dependency, component_names[dependency.component_id]
                 ),
             )

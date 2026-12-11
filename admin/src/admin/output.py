@@ -12,6 +12,7 @@ from admin.channel import (
     ComponentChannelListItem,
 )
 from admin.delete import DeleteSummary
+from admin.dependency import DependencyResult, EdgeChange
 from admin.format import format_constraint_fields
 from admin.query import (
     ArtifactInfo,
@@ -181,12 +182,45 @@ def render_channel_delete_text(summary: ChannelDeleteSummary) -> str:
     return f"deleted channel {summary.name!r} (pointers={summary.pointers})"
 
 
+def _edge_change_lines(change: EdgeChange) -> list[str]:
+    match change.kind:
+        case "added":
+            return [f"  + {change.after}"]
+        case "replaced":
+            return [f"  ~ {" ; ".join(change.before)} -> {change.after}"]
+        case "unchanged":
+            return [f"  = {change.after}"]
+        case "removed":
+            return [f"  - {spec}" for spec in change.before]
+        case "skipped":
+            return [f"  . {change.component} (no matching edge, skipped)"]
+
+
+def render_dependency_text(result: DependencyResult) -> str:
+    lines: list[str] = []
+    for target in result.targets:
+        lines.append(f"{target.target} (id {target.target_id})")
+        for change in target.changes:
+            lines.extend(_edge_change_lines(change))
+
+    summary = (
+        f"{len(result.targets)} target(s): {result.added} added, "
+        f"{result.replaced} replaced, {result.removed} removed, "
+        f"{result.unchanged} unchanged, {result.skipped} skipped"
+    )
+    if result.dry_run:
+        summary = f"{summary} [dry run: nothing written]"
+    lines.append(summary)
+    return "\n".join(lines)
+
+
 def _json_ready(
     result: ListResult
     | InfoResult
     | ChannelListResult
     | ChannelInfoResult
-    | ChannelDeleteSummary,
+    | ChannelDeleteSummary
+    | DependencyResult,
 ) -> Any:
     if isinstance(result, list):
         return [asdict(item) for item in result]
@@ -198,7 +232,8 @@ def render_json(
     | InfoResult
     | ChannelListResult
     | ChannelInfoResult
-    | ChannelDeleteSummary,
+    | ChannelDeleteSummary
+    | DependencyResult,
 ) -> str:
     return json.dumps(_json_ready(result), indent=2)
 

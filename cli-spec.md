@@ -78,6 +78,8 @@ cr channel unset <channel> <component>
 cr channel list [<component>] [--json]
 cr channel info <channel> [<component>] [--json]
 cr channel delete <channel> [-y]
+cr dependency set [-y] [--dry-run] [--no-add] [--json] <entity> <spec> | <spec> --dependency <dep>...
+cr dependency unset [-y] [--dry-run] [--json] <entity> <spec> | <spec> --dependency <key>...
 ```
 
 `entity` is `component`, `release`, or `target` for `delete`/`list`, and also
@@ -211,7 +213,7 @@ Optional:
 * `<component>:<=<max>[:(stable|any)]` - inclusive upper bound.
 * `<component>:>=<min>[:(stable|any)],<=<max>[:(stable|any)]` - inclusive range. Bound clauses may appear in either order.
 
-Omitting a lower or upper clause leaves that side unbounded. `any` and an omitted flag mean no stability restriction; `stable` requires a stable release at that clause. `<` and `>` exclusive bounds are not supported. Numeric constraints use `>=`, `<=`, or `=`; string constraints use `=` only.
+Bounds are inclusive and compared as full versions: `<=7.2` means `<=7.2.0`, so `7.2.1` is excluded (use e.g. `<=7.2.99` to cap at the 7.2.x line). Omitting a lower or upper clause leaves that side unbounded. `any` and an omitted flag mean no stability restriction; `stable` requires a stable release at that clause. `<` and `>` exclusive bounds are not supported. Numeric constraints use `>=`, `<=`, or `=`; string constraints use `=` only.
 
 The optional scope prefix `[<os>[/<arch>]@]` scopes a dependency edge to a platform. `windows@component` means Windows with any architecture; `windows/x64@component` pins both OS and arch. Omitting the prefix leaves the edge unconditional. On upload `--os`/`--arch` and in dependency scopes, the sentinel `any` means no restriction (stored as SQL NULL).
 
@@ -302,10 +304,60 @@ machine-readable output, same as `list`/`info` for the hierarchy commands.
 
 ---
 
+## `dependency`
+
+```
+cr dependency set [-y] [--dry-run] [--no-add] [--json] <entity> <spec> | <spec> --dependency <dep>...
+cr dependency unset [-y] [--dry-run] [--json] <entity> <spec> | <spec> --dependency <key>...
+```
+
+Changes the declared dependencies of targets that are already uploaded, so
+a compatibility cap (for example `ffmpeg<=7.2` on an existing release) needs
+no re-upload. Dependencies are stored per target and are not covered by any
+hash or signature; the API reads them live, so an edit applies to the next
+request.
+
+`entity` is `component`, `release`, or `target`, inferred from `spec` exactly
+as for `delete`/`info`. A `target` spec edits that one target; a `release`
+spec edits every target of the release; a `component` spec edits every
+target of every release of the component. Scopes that span several targets
+ask for confirmation (`[y/N]`) before connecting unless `-y/--yes` or
+`--dry-run` is given. An ambiguous target spec is rejected with the
+candidate ids, as for `info`.
+
+An edge is identified by `(component, os, arch, #constraint set)`.
+
+* `set --dependency <dep>` takes the `upload --dependency` grammar. Every
+  stored edge with the same identity is replaced as a whole: the given
+  clauses become the stored bounds exactly, and omitted sides become
+  unbounded (to cap `ffmpeg:>=7.0.0`, give `ffmpeg:>=7.0.0,<=7.2`). A target
+  with no edge of that identity gains one, unless `--no-add` is given, in
+  which case that target is skipped.
+* `unset --dependency <key>` takes only the identity,
+  `[<os>[/<arch>]@]<component>[#<constraint>...]`, and removes the matching
+  edges; version clauses are rejected. Targets without a match are skipped.
+* If no selected target had an edge to replace/remove (for `unset`, or for
+  `set --no-add`), the command fails with exit code `14` so typos are not
+  silent. `set` fails with exit code `11` when a dependency component does
+  not exist in the registry.
+* The whole selection is edited in one transaction: all targets change or
+  none do. `--dry-run` performs the edit, prints the result and rolls it
+  back.
+
+Output lists each touched target with one line per edge (`+` added, `~`
+replaced, `-` removed, `=` unchanged, `.` skipped) and a summary line;
+`--json` prints the same data.
+
+```
+cr dependency set app:0.2.9-dev.26.alpha.3 --dependency 'ffmpeg:>=7.0.0,<=7.2'
+cr dependency set app:1.0.0 --dry-run --no-add --dependency 'ffmpeg:<=7.2'
+cr dependency unset app:1.0.0@windows/amd64 --dependency windows@plugin#windows_version_major:>=10
+```
+
 # Configuration Object
 
 Every command JSON includes a tagged `"command"` field (`upload`, `delete`,
-`list`, `info`, or `channel`). Untagged payloads are rejected.
+`list`, `info`, `channel`, or `dependency`). Untagged payloads are rejected.
 
 Upload example:
 
@@ -380,6 +432,29 @@ server relies on `ON DELETE CASCADE` from `channel` to `channel_release`
 rather than looping over components itself. It does not accept
 `component` or `version`.
 
+`dependency` payloads carry `"command": "dependency"`, an `"action"` (`set`
+or `unset`), the selector fields of `delete`/`info` (`entity`, and `id` or
+`component`, `version`, `os`, `arch`, `constraints`), a `"dependencies"` list,
+`"dry_run"`, `"json"`, and (`set` only) `"no_add"`. For `set` each entry has
+the upload dependency shape; for `unset` entries hold the identity only
+(`component`, optional `os`/`arch`/`constraints`):
+
+```json
+{
+  "command": "dependency",
+  "action": "set",
+  "entity": "release",
+  "component": "app",
+  "version": "0.2.9-dev.26.alpha.3",
+  "dependencies": [
+    {"component": "ffmpeg", "min": "7.0.0", "max": "7.2"}
+  ],
+  "dry_run": false,
+  "json": false,
+  "no_add": false
+}
+```
+
 The CLI does not validate the channel name's format or that the version
 exists — those are server-side checks, same as for the other commands.
 
@@ -398,8 +473,8 @@ json config bytes
 ────────────────────────────
 ```
 
-`delete`, `list`, and `info` send only the length-prefixed JSON config, then
-close stdin. Admin stdout for those commands is forwarded to the CLI stdout.
+`delete`, `list`, `info`, `channel`, and `dependency` send only the
+length-prefixed JSON config, then close stdin. Admin stdout for those commands is forwarded to the CLI stdout.
 
 ### Header
 

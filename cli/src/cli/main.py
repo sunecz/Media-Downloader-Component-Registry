@@ -39,6 +39,7 @@ def main(argv: list[str] | None = None) -> None:
         "list": _run_list,
         "info": _run_info,
         "channel": _run_channel,
+        "dependency": _run_dependency,
     }
     dispatch[parsed.command](parsed)
 
@@ -142,6 +143,24 @@ def _run_channel(parsed: argparse.Namespace) -> None:
     if parsed.channel_action == "delete":
         _confirm_channel_delete(parsed)
     _send_framed(parsed, protocol.build_channel_config(parsed))
+
+
+def _confirm_dependency_edit(parsed: argparse.Namespace) -> None:
+    # Only multi-target edits are confirmed.
+    if parsed.yes or parsed.dry_run or parsed.entity == "target":
+        return
+    reply = input(
+        f"{parsed.dependency_action.capitalize()} dependencies on every "
+        f"target of {parsed.entity} {parsed.spec_text}? "
+        "(--dry-run previews) [y/N] "
+    )
+    if reply.strip().lower() not in {"y", "yes"}:
+        sys.exit(1)
+
+
+def _run_dependency(parsed: argparse.Namespace) -> None:
+    _confirm_dependency_edit(parsed)
+    _send_framed(parsed, protocol.build_dependency_config(parsed))
 
 
 if __name__ == "__main__":

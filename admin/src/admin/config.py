@@ -133,11 +133,69 @@ class ChannelCommand(msgspec.Struct, frozen=True, tag="channel", tag_field="comm
     json: bool = False
 
 
-type QueryCommand = DeleteCommand | ListCommand | InfoCommand
-type Command = UploadCommand | DeleteCommand | ListCommand | InfoCommand | ChannelCommand
-type _WireCommand = (
-    _RawUploadCommand | DeleteCommand | ListCommand | InfoCommand | ChannelCommand
+class DependencyCommand(
+    msgspec.Struct, frozen=True, tag="dependency", tag_field="command"
+):
+    """`dependencies` are full edges for `set`, identity-only for `unset`."""
+
+    action: Literal["set", "unset"]
+    entity: Literal["component", "release", "target"]
+    id: int | None = None
+    component: str | None = None
+    version: str | None = None
+    os: str | None = None
+    arch: str | None = None
+    constraints: list[ConstraintConfig] = []
+    dependencies: list[DependencyConfig] = []
+    dry_run: bool = False
+    no_add: bool = False
+    json: bool = False
+
+
+type QueryCommand = DeleteCommand | ListCommand | InfoCommand | DependencyCommand
+type Command = (
+    UploadCommand
+    | DeleteCommand
+    | ListCommand
+    | InfoCommand
+    | ChannelCommand
+    | DependencyCommand
 )
+type _WireCommand = (
+    _RawUploadCommand
+    | DeleteCommand
+    | ListCommand
+    | InfoCommand
+    | ChannelCommand
+    | DependencyCommand
+)
+
+type ConstraintKey = tuple[str, int | None, int | None, str | None]
+type DependencyIdentity = tuple[
+    str, str | None, str | None, frozenset[ConstraintKey]
+]
+
+
+def constraint_key(
+    kind: str,
+    min: int | None,
+    max: int | None,
+    value: str | None,
+) -> ConstraintKey:
+    """Comparable key of one constraint, from config or a stored row."""
+    return (kind, min, max, value)
+
+
+def dependency_identity(dep: DependencyConfig) -> DependencyIdentity:
+    """Edge identity: component, scope and constraint set (not the bounds)."""
+    keys: set[ConstraintKey] = set()
+    for constraint in dep.constraints:
+        match constraint:
+            case StrConstraintConfig(name=name, value=value):
+                keys.add(constraint_key(name, None, None, value))
+            case RangeConstraintConfig(name=name, min=min, max=max):
+                keys.add(constraint_key(name, min, max, None))
+    return (dep.component, dep.os, dep.arch, frozenset(keys))
 
 
 def _validate_constraints(
@@ -236,6 +294,43 @@ def _validate_dependencies(
         )
 
     return validated
+
+
+def _validate_dependency_command(cmd: DependencyCommand) -> DependencyCommand:
+    """Check the edge list of a `dependency` command."""
+    if not cmd.dependencies:
+        raise ValidationError(
+            f"dependency {cmd.action} requires at least one dependency"
+        )
+    if cmd.action == "unset" and cmd.no_add:
+        raise ValidationError("--no-add is only valid for dependency set")
+
+    dependencies = _validate_dependencies(cmd.dependencies)
+
+    if cmd.action == "unset":
+        for i, dep in enumerate(dependencies):
+            if (
+                dep.version is not None
+                or dep.require_stable is not None
+                or dep.is_range
+            ):
+                raise ValidationError(
+                    f"dependencies[{i}]: dependency unset takes only the edge "
+                    "identity (component, scope, constraints), not version "
+                    "clauses"
+                )
+
+    seen: set[DependencyIdentity] = set()
+    for i, dep in enumerate(dependencies):
+        identity = dependency_identity(dep)
+        if identity in seen:
+            raise ValidationError(
+                f"dependencies[{i}]: duplicate edge for {dep.component!r} "
+                "with the same scope and constraints"
+            )
+        seen.add(identity)
+
+    return msgspec.structs.replace(cmd, dependencies=dependencies)
 
 
 def _validate_command(cmd: QueryCommand) -> Command:
@@ -421,5 +516,8 @@ def parse_command(raw_bytes: bytes) -> Command:
             return _validate_upload_command(raw)
         case ChannelCommand():
             return _validate_channel_command(raw)
+        case DependencyCommand():
+            _validate_command(raw)
+            return _validate_dependency_command(raw)
         case _:
             return _validate_command(raw)

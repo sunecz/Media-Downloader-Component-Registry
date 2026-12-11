@@ -39,12 +39,14 @@ from admin.channel import (
 from admin.config import (
     ChannelCommand,
     DeleteCommand,
+    DependencyCommand,
     InfoCommand,
     ListCommand,
     UploadCommand,
     parse_command,
 )
 from admin.delete import delete, remove_storage
+from admin.dependency import run_dependency
 from admin.errors import AdminError
 from admin.ingest import create_engine_from_env, ingest
 from admin.output import (
@@ -52,6 +54,7 @@ from admin.output import (
     render_channel_delete_text,
     render_channel_text,
     render_delete_text,
+    render_dependency_text,
     render_json,
     render_text,
 )
@@ -112,6 +115,8 @@ def _run() -> int:
             return _run_info(cmd)
         case ChannelCommand():
             return _run_channel(cmd)
+        case DependencyCommand():
+            return _run_dependency(cmd)
 
 
 def _storage_base() -> Path:
@@ -238,3 +243,22 @@ def _run_channel(cmd: ChannelCommand) -> int:
             case "delete":
                 print(render_channel_delete_text(delete_channel(session, cmd)))
                 return 0
+
+
+def _run_dependency(cmd: DependencyCommand) -> int:
+    engine = create_engine_from_env()
+    with Session(engine) as session:
+        # Dry run: apply, render, then roll back.
+        transaction = session.begin()
+        try:
+            result = run_dependency(session, cmd)
+        except BaseException:
+            transaction.rollback()
+            raise
+        if cmd.dry_run:
+            transaction.rollback()
+        else:
+            transaction.commit()
+    rendered = render_json(result) if cmd.json else render_dependency_text(result)
+    print(rendered)
+    return 0

@@ -9,6 +9,7 @@ from typing import Any
 
 from cli.args import (
     ConstraintArg,
+    DependencyArg,
     EntityIdSpec,
     EntityKeySpec,
     ExactDependencyArg,
@@ -29,57 +30,58 @@ def _constraint_config(constraint: ConstraintArg) -> dict[str, Any]:
             return {"type": "range", "name": name, "min": min, "max": max}
 
 
+def _dependency_config(dep: DependencyArg) -> dict[str, Any]:
+    """Convert a parsed dependency to its protocol representation."""
+    row: dict[str, Any] = {}
+    match dep:
+        case ExactDependencyArg(
+            component=component,
+            version=version,
+            require_stable=require_stable,
+        ):
+            row["component"] = component
+            if version is not None or require_stable is not None:
+                row["version"] = version
+            if require_stable is not None:
+                row["require_stable"] = require_stable
+        case RangeDependencyArg(
+            component=component,
+            min=min,
+            max=max,
+            min_require_stable=min_require_stable,
+            max_require_stable=max_require_stable,
+        ):
+            row["component"] = component
+            unbounded = (
+                min is None
+                and max is None
+                and min_require_stable is None
+                and max_require_stable is None
+            )
+            if not unbounded:
+                row["min"] = min
+                row["max"] = max
+                if min_require_stable is not None:
+                    row["min_require_stable"] = min_require_stable
+                if max_require_stable is not None:
+                    row["max_require_stable"] = max_require_stable
+
+    if dep.os is not None or dep.arch is not None:
+        row["os"] = dep.os
+        row["arch"] = dep.arch
+    if dep.constraints:
+        row["constraints"] = [
+            _constraint_config(constraint)
+            for constraint in dep.constraints
+        ]
+    return row
+
+
 def build_upload_config(args: argparse.Namespace) -> dict[str, Any]:
     """Build the JSON configuration object for `cr upload`."""
     constraints = [_constraint_config(c) for c in args.constraint]
 
-    dependencies: list[dict[str, Any]] = []
-    for dep in args.dependency:
-        row: dict[str, Any] = {}
-        match dep:
-            case ExactDependencyArg(
-                component=component,
-                version=version,
-                require_stable=require_stable,
-            ):
-                row["component"] = component
-                if version is not None or require_stable is not None:
-                    row["version"] = version
-                if require_stable is not None:
-                    row["require_stable"] = require_stable
-            case RangeDependencyArg(
-                component=component,
-                min=min,
-                max=max,
-                min_require_stable=min_require_stable,
-                max_require_stable=max_require_stable,
-            ):
-                row["component"] = component
-                unbounded = (
-                    min is None
-                    and max is None
-                    and min_require_stable is None
-                    and max_require_stable is None
-                )
-                if not unbounded:
-                    row["min"] = min
-                    row["max"] = max
-                    if min_require_stable is not None:
-                        row["min_require_stable"] = min_require_stable
-                    if max_require_stable is not None:
-                        row["max_require_stable"] = max_require_stable
-            case _:
-                raise TypeError(f"unexpected dependency type: {type(dep)!r}")
-
-        if dep.os is not None or dep.arch is not None:
-            row["os"] = dep.os
-            row["arch"] = dep.arch
-        if dep.constraints:
-            row["constraints"] = [
-                _constraint_config(constraint)
-                for constraint in dep.constraints
-            ]
-        dependencies.append(row)
+    dependencies = [_dependency_config(dep) for dep in args.dependency]
 
     return {
         "command": "upload",
@@ -171,6 +173,22 @@ def build_list_config(args: argparse.Namespace) -> dict[str, Any]:
 def build_info_config(args: argparse.Namespace) -> dict[str, Any]:
     """Build the JSON configuration object for `cr info`."""
     return _query_config("info", args, include_json=True)
+
+
+def build_dependency_config(args: argparse.Namespace) -> dict[str, Any]:
+    """Build the JSON configuration object for `cr dependency <action>`."""
+    config: dict[str, Any] = {
+        "command": "dependency",
+        "action": args.dependency_action,
+        "entity": args.entity,
+        **_spec_fields(args),
+        "dependencies": [_dependency_config(dep) for dep in args.dependency],
+        "dry_run": args.dry_run,
+        "json": args.json,
+    }
+    if args.dependency_action == "set":
+        config["no_add"] = args.no_add
+    return config
 
 
 def build_channel_config(args: argparse.Namespace) -> dict[str, Any]:
