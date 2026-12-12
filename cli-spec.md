@@ -124,6 +124,17 @@ COMPONENT[:VERSION[@OS[/ARCH]][#CONSTRAINT]...]
 For artifacts, `spec` is an id or a storage path. In the `@OS[/ARCH]` segment,
 `any` means no restriction (for example `@any/any`, `@windows`, `@/amd64`).
 
+Versions are `MAJOR.MINOR.PATCH[-prerelease][+build]` (other common formats
+such as `1.08` or `122.0.6261.111` are normalized); a version with
+unparseable trailing text, for example `9.1-custom.1+local` (use
+`9.1.0-custom.1+local`), is rejected rather than truncated. The build is part
+of a release's identity but is ignored when ordering versions: `1.0.0+a` and
+`1.0.0+b` are separate releases that compare equal, and `1.0.0` (no build) is a
+third one. `upload` and `channel set` match the build exactly. In a lookup spec
+(`delete`/`list`/`info`/`dependency`) a version without a build matches every
+build and is rejected as ambiguous (exit `15`) when several exist; a version
+with a build matches only that build.
+
 `delete` prompts for confirmation (`[y/N]`) before opening a connection unless
 `-y/--yes` is given. `list`/`info` print human-readable text by default;
 `--json` selects machine-readable output.

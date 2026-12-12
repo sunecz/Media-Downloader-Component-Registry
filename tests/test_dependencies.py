@@ -796,3 +796,13 @@ def test_ingest_replace_same_variant_cascades_removed_artifacts(
         assert artifacts[0].storage_path == "app/1.0.0/linux-amd64/base/a.gz"
         assert artifacts[0].target_id == targets[0].id
         assert db_session.get(Target, old_target_id) is None
+
+
+def test_dependency_version_rejects_unparseable_text() -> None:
+    from admin.ingest import (
+        _parse_dependency_version,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    assert _parse_dependency_version("ffmpeg", "9.1.0-custom.1+local").build == "local"
+    with pytest.raises(ValidationError, match="MAJOR.MINOR.PATCH"):
+        _parse_dependency_version("ffmpeg", "9.1-custom.1+local")
