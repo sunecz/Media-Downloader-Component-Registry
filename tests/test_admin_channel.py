@@ -49,6 +49,26 @@ def _delete_cmd(entity: str, **kwargs: Any) -> DeleteCommand:
     return parsed
 
 
+def test_set_channel_points_at_exact_build(db_session: Session) -> None:
+    component = make_component(db_session, "app")
+    make_release(db_session, component, 1, 4, 2, original="1.4.2+a", build="a")
+    release_b = make_release(
+        db_session, component, 1, 4, 2, original="1.4.2+b", build="b"
+    )
+
+    info = set_channel(
+        db_session,
+        _cmd("set", component="app", channel="stable", version="1.4.2+b"),
+    )
+    assert info.release_id == release_b.id
+
+    with pytest.raises(NotFoundError):
+        set_channel(
+            db_session,
+            _cmd("set", component="app", channel="stable", version="1.4.2"),
+        )
+
+
 def test_set_channel_creates_pointer_and_channel(db_session: Session) -> None:
     component = make_component(db_session, "app")
     release = make_release(db_session, component, 1, 4, 2)

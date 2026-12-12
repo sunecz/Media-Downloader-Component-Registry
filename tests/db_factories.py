@@ -72,6 +72,7 @@ def make_release(
     extra: Sequence[int] = (),
     prerelease: Sequence[str] | None = None,
     original: str | None = None,
+    build: str | None = None,
 ) -> Release:
     extra_list = list(extra)
     prerelease_list = list(prerelease) if prerelease is not None else None
@@ -84,6 +85,7 @@ def make_release(
         patch=patch,
         extra=extra_list,
         prerelease=prerelease_list,
+        build=build,
     )
     session.add(release)
     session.flush()

@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from admin.config import InfoCommand, QueryCommand
 from admin.errors import AmbiguousError, NotFoundError
-from admin.ingest import find_targets_with_matching_constraint_set, match_release
+from admin.ingest import find_releases, find_targets_with_matching_constraint_set
 from core.models import Artifact, Component, Release, Target, TargetConstraint
 from admin.format import component_label, format_constraint, platform_label
 
@@ -52,13 +52,23 @@ def get_release(session: Session, cmd: QueryCommand) -> Release:
 
     component = get_component(session, cmd)
     assert cmd.version is not None
-    release = match_release(session, component.id, cmd.version)
+    matches = find_releases(session, component.id, cmd.version)
 
-    if release is None:
+    if not matches:
         raise NotFoundError(
             f"Release {cmd.version!r} of component {component.name!r} "
             "not found"
         )
+
+    if len(matches) > 1:
+        candidates = "; ".join(f"id={r.id} version={r.original}" for r in matches)
+        raise AmbiguousError(
+            f"Ambiguous release {cmd.version!r} of component "
+            f"{component.name!r}: {candidates}. "
+            "Retry with an id or the full version including the build."
+        )
+
+    release = matches[0]
 
     release.component = component
     return release

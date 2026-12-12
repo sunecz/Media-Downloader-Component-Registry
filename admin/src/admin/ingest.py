@@ -224,6 +224,34 @@ def find_targets_with_matching_constraint_set(
     ).all())
 
 
+def _release_filters(
+    component_id: int,
+    db_version: DatabaseVersionInfo,
+    *,
+    any_build: bool,
+) -> list[ColumnElement[bool]]:
+    prerelease_filter = (
+        Release.prerelease.is_(None)
+        if db_version.prerelease is None
+        else Release.prerelease == db_version.prerelease
+    )
+    filters = [
+        Release.component_id == component_id,
+        Release.major == db_version.major,
+        Release.minor == db_version.minor,
+        Release.patch == db_version.patch,
+        Release.extra == (db_version.extra or []),
+        prerelease_filter,
+    ]
+    if not any_build:
+        filters.append(
+            Release.build.is_(None)
+            if db_version.build is None
+            else Release.build == db_version.build
+        )
+    return filters
+
+
 def match_release(
     session: Session,
     component_id: int,
@@ -232,25 +260,37 @@ def match_release(
     """
     Return the release of `component_id` whose parsed version equals `version_str`.
 
-    Matching ignores the original string and compares the parsed
-    major/minor/patch/extra/prerelease fields.
+    The release key is major/minor/patch/extra/prerelease plus the build:
+    `1.0.0+a` and `1.0.0+b` are different releases, and `1.0.0` (no build)
+    matches only a release without a build. The original string is ignored.
     """
     db_version = to_db_version(parse_version(version_str))
-    prerelease_filter = (
-        Release.prerelease.is_(None)
-        if db_version.prerelease is None
-        else Release.prerelease == db_version.prerelease
-    )
     return session.scalars(
         select(Release).where(
-            Release.component_id == component_id,
-            Release.major == db_version.major,
-            Release.minor == db_version.minor,
-            Release.patch == db_version.patch,
-            Release.extra == (db_version.extra or []),
-            prerelease_filter,
+            *_release_filters(component_id, db_version, any_build=False)
         )
     ).one_or_none()
+
+
+def find_releases(
+    session: Session,
+    component_id: int,
+    version_str: str,
+) -> list[Release]:
+    """
+    Return the releases of `component_id` matching `version_str`, by id.
+
+    Like `match_release`, except that a `version_str` without a build matches
+    every build of that version.
+    """
+    db_version = to_db_version(parse_version(version_str))
+    return list(session.scalars(
+        select(Release)
+        .where(*_release_filters(
+            component_id, db_version, any_build=db_version.build is None
+        ))
+        .order_by(Release.id)
+    ))
 
 
 # ---------------------------------------------------------------------------

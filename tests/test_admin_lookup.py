@@ -80,6 +80,51 @@ def test_get_release_matches_canonical_version(db_session: Session) -> None:
     assert found.id == release.id
 
 
+def test_get_release_with_build_matches_that_build(db_session: Session) -> None:
+    component = make_component(db_session, "ffmpeg")
+    make_release(db_session, component, 9, 1, 0, original="9.1.0+a", build="a")
+    release_b = make_release(
+        db_session, component, 9, 1, 0, original="9.1.0+b", build="b"
+    )
+    found = get_release(
+        db_session,
+        _cmd(ListCommand, "release", component="ffmpeg", version="9.1.0+b"),
+    )
+    assert found.id == release_b.id
+    with pytest.raises(NotFoundError):
+        get_release(
+            db_session,
+            _cmd(ListCommand, "release", component="ffmpeg", version="9.1.0+c"),
+        )
+
+
+def test_get_release_without_build_matches_single_build(
+    db_session: Session,
+) -> None:
+    component = make_component(db_session, "ffmpeg")
+    release = make_release(
+        db_session, component, 9, 1, 0, original="9.1.0+a", build="a"
+    )
+    found = get_release(
+        db_session,
+        _cmd(ListCommand, "release", component="ffmpeg", version="9.1.0"),
+    )
+    assert found.id == release.id
+
+
+def test_get_release_without_build_is_ambiguous_for_several_builds(
+    db_session: Session,
+) -> None:
+    component = make_component(db_session, "ffmpeg")
+    make_release(db_session, component, 9, 1, 0, original="9.1.0+a", build="a")
+    make_release(db_session, component, 9, 1, 0, original="9.1.0")
+    with pytest.raises(AmbiguousError, match=r"9\.1\.0\+a"):
+        get_release(
+            db_session,
+            _cmd(ListCommand, "release", component="ffmpeg", version="9.1.0"),
+        )
+
+
 def test_get_release_not_found(db_session: Session) -> None:
     make_component(db_session, "ffmpeg")
     with pytest.raises(NotFoundError, match="9.9.9"):
