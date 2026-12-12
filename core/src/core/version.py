@@ -157,6 +157,12 @@ def parse_version(text: str) -> VersionInfo:
     # 2) Real-world fallback
     match = _REALWORLD_RE.search(raw)
 
+    # Text glued to the match (e.g. "-custom.1" in "9.1-custom.1") is part of
+    # the version and would be dropped silently; only whitespace-separated
+    # trailing text (e.g. " LTS") may be ignored.
+    if match and raw[match.end():][:1].strip():
+        match = None
+
     if not match:
         return VersionInfo(
             major=0,
@@ -231,6 +237,17 @@ class VersionRange:
     max: VersionInfo | None
 
 
+def _parse_known_version(text: str) -> VersionInfo:
+    """`parse_version`, but raises `ValueError` for an unparseable version."""
+    version = parse_version(text)
+    if version.parsed_as == "unknown":
+        raise ValueError(
+            f"invalid version {text!r}: expected "
+            "MAJOR.MINOR.PATCH[-prerelease][+build]"
+        )
+    return version
+
+
 def parse_version_range(text: str) -> VersionRange:
     """
     Parse a version or an inclusive range using `..`:
@@ -240,10 +257,10 @@ def parse_version_range(text: str) -> VersionRange:
       "A..B" -> min=A, max=B
 
     Raises ValueError if the range syntax itself is malformed (a second
-    `..` separator, or both bounds empty).
+    `..` separator, or both bounds empty) or a bound is not a valid version.
     """
     if ".." not in text:
-        version = parse_version(text)
+        version = _parse_known_version(text)
         return VersionRange(min=version, max=version)
 
     left, _, right = text.partition("..")
@@ -252,8 +269,8 @@ def parse_version_range(text: str) -> VersionRange:
             f"invalid version range {text!r}: too many '..' separators"
         )
 
-    min_version = parse_version(left) if left else None
-    max_version = parse_version(right) if right else None
+    min_version = _parse_known_version(left) if left else None
+    max_version = _parse_known_version(right) if right else None
 
     if min_version is None and max_version is None:
         raise ValueError(

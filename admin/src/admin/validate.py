@@ -82,7 +82,8 @@ def validate_version(version_str: str) -> VersionInfo:
     if info.parsed_as == "unknown":
         raise ValidationError(
             f"Version string {version_str!r} could not be parsed into a "
-            "recognisable version number"
+            "recognisable version number "
+            "(expected MAJOR.MINOR.PATCH[-prerelease][+build])"
         )
 
     return info

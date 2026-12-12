@@ -246,6 +246,54 @@ def test_empty_string():
     )
 
 # ------------------------------------------------------------------
+# Unconsumed version text must fail, not be dropped
+# ------------------------------------------------------------------
+
+
+def test_semver_custom_prerelease_with_build():
+    v = parse_version("9.1.0-custom.1+local")
+
+    check(
+        v,
+        major=9,
+        minor=1,
+        patch=0,
+        prerelease=["custom", 1],
+        build="local",
+        parsed_as="semver",
+    )
+    assert format_version(v) == "9.1.0-custom.1+local"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["9.1-custom.1+local", "9.1-foo", "1.2.3-foo!bar", "9.1-", "9.1+"],
+)
+def test_unconsumed_suffix_is_unknown(text: str):
+    assert parse_version(text).parsed_as == "unknown"
+
+
+def test_real_world_build_and_known_tags_still_parse():
+    check(
+        parse_version("9.1+custom"),
+        major=9, minor=1, patch=0, build="custom", parsed_as="realworld",
+    )
+    check(
+        parse_version("9.1-dev.1+local"),
+        major=9, minor=1, patch=0, prerelease=["dev", 1], build="local",
+        parsed_as="realworld",
+    )
+    check(
+        parse_version("1.2-rc1"),
+        major=1, minor=2, patch=0, prerelease=["rc", 1], parsed_as="realworld",
+    )
+    check(
+        parse_version("1.08"),
+        major=1, minor=8, patch=0, parsed_as="realworld",
+    )
+
+
+# ------------------------------------------------------------------
 # Identifier typing checks
 # ------------------------------------------------------------------
 
@@ -325,3 +373,17 @@ def test_version_range_rejects_empty_range() -> None:
 def test_version_range_rejects_too_many_separators() -> None:
     with pytest.raises(ValueError, match="too many '..' separators"):
         parse_version_range("1.0.0..2.0.0..3.0.0")
+
+
+def test_version_range_accepts_semver_prerelease_with_build() -> None:
+    r = parse_version_range("9.1.0-custom.1+local..")
+    assert r.min == parse_version("9.1.0-custom.1+local")
+    assert r.max is None
+
+
+@pytest.mark.parametrize(
+    "text", ["1.2.3-foo!bar", "9.1-custom.1..", "..9.1-custom.1", "nonsense"]
+)
+def test_version_range_rejects_unparseable_version(text: str) -> None:
+    with pytest.raises(ValueError, match="invalid version"):
+        parse_version_range(text)

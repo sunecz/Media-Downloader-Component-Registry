@@ -259,7 +259,12 @@ def match_release(
 
 def _parse_dependency_version(component: str, version: str) -> DatabaseVersionInfo:
     try:
-        return to_db_version(parse_version(version))
+        parsed = parse_version(version)
+        if parsed.parsed_as == "unknown":
+            raise ValueError(
+                "expected MAJOR.MINOR.PATCH[-prerelease][+build]"
+            )
+        return to_db_version(parsed)
     except Exception as exc:
         raise ValidationError(
             f"Cannot parse version {version!r} for dependency "
